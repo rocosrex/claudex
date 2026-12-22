@@ -19,6 +19,9 @@ class App {
     this.currentDocsEditor = null;
     this.currentSTT = null;
     this._navigationToken = 0;
+    this.mainPaneCollapsed = false;
+    this._mainPaneBusy = false;
+    this.alwaysOnTop = false;
     this.init();
   }
 
@@ -28,6 +31,8 @@ class App {
     this.setupUpdater();
     await this.loadData();
     this.navigate('dashboard');
+    if (localStorage.getItem('always-on-top') === '1') this.setAlwaysOnTop(true);
+    if (localStorage.getItem('main-pane-collapsed') === '1') this.setMainPaneCollapsed(true);
     this.startDiagHeartbeat();
   }
 
@@ -62,9 +67,16 @@ class App {
     this.container.innerHTML = '';
     const layout = document.createElement('div');
     layout.className = 'flex h-screen';
+    this.layout = layout;
 
     // Sidebar
-    this.sidebar.onNavigate = (view, params) => this.navigate(view, params);
+    this.sidebar.onNavigate = (view, params) => {
+      this.setMainPaneCollapsed(false);
+      return this.navigate(view, params);
+    };
+    this.sidebar.onToggleMainPane = () => this.setMainPaneCollapsed(!this.mainPaneCollapsed);
+    this.sidebar.onToggleAlwaysOnTop = () => this.setAlwaysOnTop(!this.alwaysOnTop);
+    this.sidebar.onShowMainPane = () => this.setMainPaneCollapsed(false);
     const sidebarEl = this.sidebar.render();
     const savedWidth = localStorage.getItem('sidebar-width');
     if (savedWidth) {
@@ -82,7 +94,8 @@ class App {
 
     // Main content wrapper (titlebar + content)
     const mainWrapper = document.createElement('div');
-    mainWrapper.className = 'flex-1 flex flex-col overflow-hidden';
+    mainWrapper.className = 'main-pane flex-1 flex flex-col overflow-hidden';
+    this.mainPane = mainWrapper;
 
     // Titlebar drag area for main content
     const titlebar = document.createElement('div');
@@ -103,6 +116,76 @@ class App {
     // Bottom terminal panel (persistent across navigation)
     this.bottomPanel = new BottomTerminalPanel();
     mainWrapper.appendChild(this.bottomPanel.render());
+  }
+
+  // Collapse the main pane and shrink the window to the project navigation.
+  // The pane is frozen at its current size and hidden, never display:none or
+  // squeezed: a size change would make the terminals' ResizeObservers resize
+  // the running ptys and garble TUIs such as Claude Code.
+  async setMainPaneCollapsed(collapsed) {
+    if (collapsed === this.mainPaneCollapsed || this._mainPaneBusy) return;
+    if (this.layout.querySelector('.sidebar-resize-divider.dragging')) return;
+    this._mainPaneBusy = true;
+    try {
+      if (collapsed) {
+        const navWidth = this.sidebar.container.getBoundingClientRect().width;
+        const { width, height } = this.mainPane.getBoundingClientRect();
+        this.mainPane.style.width = `${width}px`;
+        this.mainPane.style.height = `${height}px`;
+        this.layout.classList.add('main-pane-collapsed');
+        const compact = await window.api.window.setCompact(true, navWidth);
+        if (!compact) {
+          this.releaseMainPane();
+          Toast.show('Exit full screen to hide the main pane', 'info');
+          return;
+        }
+      } else {
+        const compactWidth = window.innerWidth;
+        await window.api.window.setCompact(false);
+        // Unfreeze only once the page has the full width again
+        for (let i = 0; i < 50 && window.innerWidth <= compactWidth; i++) {
+          await new Promise(resolve => setTimeout(resolve, 10));
+        }
+        this.releaseMainPane();
+      }
+      this.mainPaneCollapsed = collapsed;
+      this.sidebar.setMainPaneCollapsed(collapsed);
+      localStorage.setItem('main-pane-collapsed', collapsed ? '1' : '0');
+    } catch (e) {
+      console.error('Failed to toggle main pane:', e);
+      if (collapsed) this.releaseMainPane();
+      Toast.show('Failed to toggle the main pane', 'error');
+    } finally {
+      this._mainPaneBusy = false;
+    }
+  }
+
+  // Keep the window above other apps' windows
+  async setAlwaysOnTop(onTop) {
+    try {
+      this.alwaysOnTop = await window.api.window.setAlwaysOnTop(onTop);
+      this.sidebar.setAlwaysOnTop(this.alwaysOnTop);
+      localStorage.setItem('always-on-top', this.alwaysOnTop ? '1' : '0');
+    } catch (e) {
+      console.error('Failed to set always on top:', e);
+      Toast.show('Failed to change Always on Top', 'error');
+    }
+  }
+
+  releaseMainPane() {
+    this.layout.classList.remove('main-pane-collapsed');
+    this.mainPane.style.width = '';
+    this.mainPane.style.height = '';
+  }
+
+  toggleBottomPanel() {
+    if (!this.bottomPanel) return;
+    if (this.mainPaneCollapsed) {
+      this.setMainPaneCollapsed(false);
+      this.bottomPanel.show();
+      return;
+    }
+    this.bottomPanel.toggle();
   }
 
   setupSidebarResize(divider, sidebarEl) {
@@ -138,20 +221,31 @@ class App {
 
   setupRouting() {
     // Listen for navigation events from store
-    store.on('navigate', ({ view, params }) => this.navigate(view, params));
+    store.on('navigate', ({ view, params }) => {
+      this.setMainPaneCollapsed(false);
+      this.navigate(view, params);
+    });
 
     // Listen for bottom panel toggle
-    store.on('toggle-bottom-panel', () => {
-      if (this.bottomPanel) this.bottomPanel.toggle();
-    });
+    store.on('toggle-bottom-panel', () => this.toggleBottomPanel());
 
     // Cmd+` keyboard shortcut for bottom panel
     document.addEventListener('keydown', (e) => {
       if (e.metaKey && e.key === '`') {
         e.preventDefault();
-        if (this.bottomPanel) this.bottomPanel.toggle();
+        this.toggleBottomPanel();
       }
     });
+
+    // Cmd+B toggles the main pane. Matched by physical key so it also works
+    // with a Korean input source; captured so a terminal can't swallow it.
+    document.addEventListener('keydown', (e) => {
+      if (e.code === 'KeyB' && e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey) {
+        e.preventDefault();
+        e.stopPropagation();
+        if (!e.repeat) this.setMainPaneCollapsed(!this.mainPaneCollapsed);
+      }
+    }, true);
 
     // PgDn double-tap → STT toggle (fallback for non-xterm contexts)
     document.addEventListener('keydown', (e) => {
@@ -167,6 +261,7 @@ class App {
 
     // Listen for project form open
     store.on('open-project-form', ({ mode, project }) => {
+      this.setMainPaneCollapsed(false);
       const form = new ProjectForm({
         mode,
         project,

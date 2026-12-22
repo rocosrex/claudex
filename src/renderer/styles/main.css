@@ -87,6 +87,7 @@ body {
 .sidebar {
   width: var(--sidebar-width);
   min-width: var(--sidebar-width);
+  position: relative;
   background: var(--color-bg-secondary);
   border-right: 1px solid var(--color-border);
   display: flex;
@@ -172,6 +173,85 @@ body {
 .sidebar-resize-divider:hover,
 .sidebar-resize-divider.dragging {
   background: var(--color-primary);
+}
+
+/* ===== Sidebar title buttons ===== */
+.sidebar-title-btn {
+  position: absolute;
+  top: 7px;
+  width: 28px;
+  height: 26px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 6px;
+  color: #94a3b8;
+  transition: background 0.2s ease, color 0.2s ease;
+}
+
+.sidebar-title-btn:hover {
+  background: rgba(148, 163, 184, 0.15);
+  color: #e2e8f0;
+}
+
+.btn-toggle-main-pane {
+  right: 38px;
+}
+
+.btn-always-on-top {
+  right: 8px;
+}
+
+.btn-always-on-top.active {
+  background: rgba(99, 102, 241, 0.2);
+  color: #818cf8;
+}
+
+.btn-always-on-top.active .pin-body {
+  fill: currentColor;
+}
+
+/* ===== Main pane collapse ===== */
+
+.main-pane-collapsed {
+  overflow: hidden;
+}
+
+/* !important: the resize handler sets the sidebar width inline */
+.main-pane-collapsed > .sidebar {
+  width: 100% !important;
+  min-width: 0 !important;
+  border-right: none;
+}
+
+.main-pane-collapsed > .sidebar-resize-divider {
+  display: none;
+}
+
+/* App.setMainPaneCollapsed pins width/height inline. The transform makes the
+   pane the containing block of the position:fixed bottom terminal, so that
+   keeps its size too (-4px: it also spans the resize divider). */
+.main-pane-collapsed > .main-pane {
+  --sidebar-width: -4px;
+  position: fixed;
+  top: 0;
+  left: 0;
+  flex: none;
+  transform: translateX(0);
+  visibility: hidden;
+  pointer-events: none;
+}
+
+/* An open bottom terminal has the class "visible", which Tailwind also defines
+   as visibility: visible, so it would show through the hidden pane */
+.main-pane-collapsed > .main-pane .visible {
+  visibility: hidden;
+}
+
+/* Small dialogs (rename, new file, ...) must fit the narrow window */
+body:has(.main-pane-collapsed) .modal-card {
+  min-width: 0;
+  max-width: calc(100vw - 16px);
 }
 
 /* ===== Modal ===== */

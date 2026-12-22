@@ -60,6 +60,11 @@ contextBridge.exposeInMainWorld('api', {
   clipboard: {
     writeText: (text) => ipcRenderer.send('clipboard:writeText', text),
   },
+  // Window
+  window: {
+    setCompact: (compact, width) => ipcRenderer.invoke('window:setCompact', compact, width),
+    setAlwaysOnTop: (onTop) => ipcRenderer.invoke('window:setAlwaysOnTop', onTop),
+  },
   // Security
   security: {
     encryptPassword: (plaintext) => ipcRenderer.invoke('security:encryptPassword', plaintext),

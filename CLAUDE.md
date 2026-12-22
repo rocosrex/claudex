@@ -211,6 +211,8 @@ claudex/
 - `terminal:data` (main→renderer), `terminal:exit` (main→renderer)
 - `terminal:openExternal`
 - `stats:dashboard`
+- `window:setCompact` (main pane 접기/펴기에 맞춰 창 축소/복원)
+- `window:setAlwaysOnTop` (창을 항상 다른 앱 위에 표시)
 - `clipboard:writeText` (renderer→main; OSC 52 clipboard writes from the pty)
 
 ## 코딩 규칙
