@@ -1,0 +1,38 @@
+# Claudex Terminal (Rust prototype)
+
+A native macOS terminal built with [GPUI](https://crates.io/crates/gpui) and
+[alacritty_terminal](https://crates.io/crates/alacritty_terminal). No web view.
+It is independent of the Electron app in the parent folder.
+
+```bash
+./bundle.sh                            # build "target/Claudex Terminal.app"
+cargo run --release                    # login shell
+cargo run --release -- -e claude --cwd ~/some/project
+cargo test --features snapshot         # Hangul, input method, selection, keys
+```
+
+Render to a PNG without touching the screen (needs `--features snapshot`):
+
+```bash
+cargo run --features snapshot -- -e claude --snapshot out.png --delay 8000 --type "안녕" --preedit "한"
+```
+
+## Hangul
+
+- Every syllable owns exactly two columns and is shaped on its own, so nothing
+  after it drifts (`frame.rs`).
+- Decomposed text (NFD, e.g. macOS file names) is composed for display, copy
+  and paste (`hangul.rs`).
+- Text being composed is drawn underlined at the caret and reaches the program
+  only once macOS commits it (`view.rs`, `EntityInputHandler`).
+- Ctrl shortcuts work with the Korean input source active (`keys.rs`).
+- A UTF-8 locale is set when the app is opened from Finder (`session.rs`).
+
+Fonts: `CLAUDEX_FONT` (default Menlo), `CLAUDEX_HANGUL_FONT` (default Apple SD
+Gothic Neo; D2Coding also works well).
+
+## Not done yet
+
+Tabs, splits, settings, clickable links, search, cursor blinking, SSH.
+While composing in the middle of a line, the character under the caret is
+covered until the syllable is committed.

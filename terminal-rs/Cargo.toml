@@ -1,0 +1,33 @@
+[package]
+name = "claudex-terminal"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Prototype: native Rust terminal with first-class Hangul support"
+
+[lib]
+name = "claudex_terminal"
+
+[features]
+# Off-screen PNG capture of the real Metal renderer (--snapshot), for tests.
+snapshot = ["gpui/test-support", "gpui_platform/test-support", "dep:image"]
+
+[dependencies]
+alacritty_terminal = "0.26"
+anyhow = "1"
+futures = "0.3"
+gpui = "0.3"
+gpui_platform = { version = "0.3", features = ["font-kit", "runtime_shaders"] }
+image = { version = "0.25", default-features = false, features = ["png"], optional = true }
+unicode-normalization = "0.1"
+unicode-width = "0.2"
+
+[dev-dependencies]
+gpui = { version = "0.3", features = ["test-support"] }
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+lto = "thin"
+strip = true

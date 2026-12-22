@@ -1,0 +1,8 @@
+//! Native terminal prototype for Claudex: alacritty_terminal + GPUI.
+pub mod frame;
+pub mod hangul;
+pub mod keys;
+pub mod mouse;
+pub mod palette;
+pub mod session;
+pub mod view;
