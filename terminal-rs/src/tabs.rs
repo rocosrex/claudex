@@ -1,8 +1,9 @@
-//! One window with several terminals. The bar is hidden while there is only
-//! one tab, like Terminal.app.
+//! One window with several terminals: tabs, each split into panes. The bar is
+//! hidden while there is only one tab, like Terminal.app.
 
 use crate::palette;
 use crate::session::{GridSize, Session};
+use crate::tree::{Axis, Direction, Tree};
 use crate::view::{Quit, TerminalEvent, TerminalView};
 use alacritty_terminal::event::Event;
 use futures::channel::mpsc::UnboundedReceiver;
@@ -11,7 +12,7 @@ use gpui::*;
 use std::path::PathBuf;
 use std::time::Duration;
 
-actions!(tabs, [NewTab, CloseTab, NextTab, PreviousTab]);
+actions!(tabs, [NewTab, Close, NextTab, PreviousTab, SplitRight, SplitDown, FocusLeft, FocusRight, FocusUp, FocusDown]);
 
 /// Jump to a tab by position; the last position means the last tab.
 #[derive(Clone, PartialEq, Action)]
@@ -20,11 +21,23 @@ pub struct SelectTab(pub usize);
 
 const LAST: usize = 8;
 const BAR_HEIGHT: f32 = 30.;
+/// Panes cannot be split below this size
+const MIN_GRID: GridSize = GridSize { cols: 10, rows: 3 };
+/// Panes cannot be dragged below this size
+const MIN_PANE: Pixels = px(80.);
+/// Easier to grab than the line that is drawn
+const DIVIDER: Pixels = px(8.);
 
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("cmd-t", NewTab, None),
-        KeyBinding::new("cmd-w", CloseTab, None),
+        KeyBinding::new("cmd-w", Close, None),
+        KeyBinding::new("cmd-d", SplitRight, None),
+        KeyBinding::new("cmd-shift-d", SplitDown, None),
+        KeyBinding::new("cmd-alt-left", FocusLeft, None),
+        KeyBinding::new("cmd-alt-right", FocusRight, None),
+        KeyBinding::new("cmd-alt-up", FocusUp, None),
+        KeyBinding::new("cmd-alt-down", FocusDown, None),
         KeyBinding::new("cmd-shift-w", Quit, None),
         KeyBinding::new("ctrl-tab", NextTab, None),
         KeyBinding::new("ctrl-shift-tab", PreviousTab, None),
@@ -40,31 +53,67 @@ pub fn bind_keys(cx: &mut App) {
 pub type Opened = (Session, UnboundedReceiver<Event>);
 type Opener = Box<dyn Fn(Option<PathBuf>, GridSize) -> anyhow::Result<Opened>>;
 
-struct Tab {
+struct Pane {
     view: Entity<TerminalView>,
+    _events: Subscription,
+}
+
+struct Tab {
+    id: usize,
+    /// Never empty; `tree` says where each one goes
+    panes: Vec<Pane>,
+    tree: Tree<EntityId>,
+    focused: EntityId,
     label: SharedString,
     /// Rang the bell while in the background
     bell: bool,
-    _events: Subscription,
+}
+
+impl Tab {
+    fn pane(&self, id: EntityId) -> Option<&Entity<TerminalView>> {
+        self.panes.iter().map(|p| &p.view).find(|v| v.entity_id() == id)
+    }
+
+    fn view(&self) -> &Entity<TerminalView> {
+        self.pane(self.focused).unwrap_or(&self.panes[0].view)
+    }
+
+    fn running(&self, cx: &App) -> Vec<String> {
+        self.panes.iter().filter_map(|p| p.view.read(cx).session().running()).collect()
+    }
 }
 
 pub struct Tabs {
     tabs: Vec<Tab>,
     active: usize,
+    next_id: usize,
     open: Opener,
     window_title: SharedString,
     asking: bool,
+    /// Where the panes are drawn
+    area: Bounds<Pixels>,
+    /// The divider being dragged
+    dragging: Option<usize>,
 }
 
 impl Tabs {
-    /// `open` starts the shell for each further tab.
+    /// `open` starts the shell for each further terminal.
     pub fn new(
         first: Opened,
         open: impl Fn(Option<PathBuf>, GridSize) -> anyhow::Result<Opened> + 'static,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let mut this = Self { tabs: Vec::new(), active: 0, open: Box::new(open), window_title: SharedString::default(), asking: false };
+        let mut this = Self {
+            tabs: Vec::new(),
+            active: 0,
+            next_id: 0,
+            open: Box::new(open),
+            window_title: SharedString::default(),
+            asking: false,
+            area: Bounds::default(),
+            dragging: None,
+        };
         this.add(first, None, window, cx);
 
         let weak = cx.weak_entity();
@@ -84,20 +133,24 @@ impl Tabs {
         this
     }
 
+    /// The terminal that has the keyboard.
     pub fn active(&self) -> &Entity<TerminalView> {
-        &self.tabs[self.active].view
+        self.tabs[self.active].view()
     }
 
-    fn position(&self, id: EntityId) -> Option<usize> {
-        self.tabs.iter().position(|t| t.view.entity_id() == id)
+    fn position(&self, id: usize) -> Option<usize> {
+        self.tabs.iter().position(|t| t.id == id)
     }
 
-    /// Insert after the current tab and switch to it.
-    fn add(&mut self, opened: Opened, font_size: Option<f32>, window: &mut Window, cx: &mut Context<Self>) {
+    fn tab_of(&self, pane: EntityId) -> Option<usize> {
+        self.tabs.iter().position(|t| t.pane(pane).is_some())
+    }
+
+    fn pane(&self, opened: Opened, font_size: Option<f32>, window: &mut Window, cx: &mut Context<Self>) -> Pane {
         let (session, events) = opened;
         let view = cx.new(|cx| TerminalView::new(session, events, font_size, window, cx));
-        let subscription = cx.subscribe_in(&view, window, |tabs, view, event, window, cx| {
-            let Some(index) = tabs.position(view.entity_id()) else { return };
+        let events = cx.subscribe_in(&view, window, |tabs, view, event, window, cx| {
+            let Some(index) = tabs.tab_of(view.entity_id()) else { return };
             match event {
                 TerminalEvent::TitleChanged => tabs.refresh_labels(window, cx),
                 TerminalEvent::Bell if index != tabs.active => {
@@ -105,42 +158,93 @@ impl Tabs {
                     cx.notify();
                 }
                 TerminalEvent::Bell => {}
-                TerminalEvent::Exited => tabs.remove(index, window, cx),
+                TerminalEvent::Clicked => tabs.focus_pane(view.entity_id(), window, cx),
+                TerminalEvent::Exited => tabs.remove_pane(view.entity_id(), window, cx),
             }
         });
+        Pane { view, _events: events }
+    }
+
+    /// Insert after the current tab and switch to it.
+    fn add(&mut self, opened: Opened, font_size: Option<f32>, window: &mut Window, cx: &mut Context<Self>) {
+        let pane = self.pane(opened, font_size, window, cx);
+        let focused = pane.view.entity_id();
         let index = if self.tabs.is_empty() { 0 } else { self.active + 1 };
-        self.tabs.insert(index, Tab { view, label: SharedString::default(), bell: false, _events: subscription });
+        let id = self.next_id;
+        self.next_id += 1;
+        let tab = Tab { id, panes: vec![pane], tree: Tree::Leaf(focused), focused, label: SharedString::default(), bell: false };
+        self.tabs.insert(index, tab);
         self.select(index, window, cx);
     }
 
-    pub fn new_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (directory, grid, font_size) = self.active().update(cx, |view, cx| {
+    /// Start a shell in the folder of the current terminal.
+    fn open_beside(&mut self, grid: GridSize, window: &mut Window, cx: &mut Context<Self>) -> Option<(Opened, f32)> {
+        let (directory, font_size) = self.active().update(cx, |view, cx| {
             // Finish the syllable being composed where it was typed
             view.leave(cx);
-            (view.session().working_directory(), view.grid(), view.font_size())
+            (view.session().working_directory(), view.font_size())
         });
         match (self.open)(directory, grid) {
-            Ok(opened) => self.add(opened, Some(font_size), window, cx),
+            Ok(opened) => Some((opened, font_size)),
             Err(error) => {
-                drop(window.prompt(PromptLevel::Critical, "Could not open a new tab", Some(&format!("{error:#}")), &["OK"], cx));
+                drop(window.prompt(PromptLevel::Critical, "Could not open a new terminal", Some(&format!("{error:#}")), &["OK"], cx));
+                None
             }
+        }
+    }
+
+    pub fn new_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let grid = self.active().read(cx).grid();
+        if let Some((opened, font_size)) = self.open_beside(grid, window, cx) {
+            self.add(opened, Some(font_size), window, cx);
+        }
+    }
+
+    pub fn split(&mut self, axis: Axis, window: &mut Window, cx: &mut Context<Self>) {
+        let mut grid = self.active().read(cx).grid();
+        match axis {
+            Axis::Horizontal => grid.cols /= 2,
+            Axis::Vertical => grid.rows /= 2,
+        }
+        if grid.cols < MIN_GRID.cols || grid.rows < MIN_GRID.rows {
+            return; // no room for two
+        }
+        let Some((opened, font_size)) = self.open_beside(grid, window, cx) else { return };
+        let pane = self.pane(opened, Some(font_size), window, cx);
+        let id = pane.view.entity_id();
+        let tab = &mut self.tabs[self.active];
+        tab.tree.split(tab.focused, axis, id);
+        tab.panes.push(pane);
+        self.focus_pane(id, window, cx);
+    }
+
+    /// Give the keyboard to a terminal in the active tab.
+    fn focus_pane(&mut self, id: EntityId, window: &mut Window, cx: &mut Context<Self>) {
+        self.tabs[self.active].focused = id;
+        for pane in self.tabs.iter().flat_map(|t| &t.panes) {
+            if pane.view.entity_id() != id {
+                pane.view.update(cx, |view, cx| view.leave(cx));
+            }
+        }
+        self.active().focus_handle(cx).focus(window, cx);
+        self.refresh_labels(window, cx);
+        cx.notify();
+    }
+
+    fn focus_neighbor(&mut self, direction: Direction, window: &mut Window, cx: &mut Context<Self>) {
+        let tab = &self.tabs[self.active];
+        if let Some(id) = tab.tree.neighbor(tab.focused, direction) {
+            self.focus_pane(id, window, cx);
         }
     }
 
     fn select(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if index >= self.tabs.len() {
-            return;
-        }
-        for (i, tab) in self.tabs.iter().enumerate() {
-            if i != index {
-                tab.view.update(cx, |view, cx| view.leave(cx));
-            }
-        }
+        let Some(tab) = self.tabs.get_mut(index) else { return };
+        tab.bell = false;
+        let focused = tab.focused;
         self.active = index;
-        self.tabs[index].bell = false;
-        self.active().focus_handle(cx).focus(window, cx);
-        self.refresh_labels(window, cx);
-        cx.notify();
+        self.dragging = None;
+        self.focus_pane(focused, window, cx);
     }
 
     fn step(&mut self, by: isize, window: &mut Window, cx: &mut Context<Self>) {
@@ -158,16 +262,46 @@ impl Tabs {
         self.select(next.min(self.tabs.len() - 1), window, cx);
     }
 
+    /// Remove one terminal, and its tab if it was the last one there.
+    fn remove_pane(&mut self, id: EntityId, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(index) = self.tab_of(id) else { return };
+        let tab = &mut self.tabs[index];
+        let Some(next) = tab.tree.remove(id) else { return self.remove(index, window, cx) };
+        tab.panes.retain(|p| p.view.entity_id() != id);
+        if tab.focused == id {
+            tab.focused = next;
+        }
+        self.dragging = None;
+        // Also moves the keyboard if it was in the removed terminal
+        self.focus_pane(self.tabs[self.active].focused, window, cx);
+    }
+
     /// Ask first if a program would be stopped.
     fn close(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(view) = self.tabs.get(index).map(|t| t.view.clone()) else { return };
-        match view.read(cx).session().running() {
-            None => self.remove(index, window, cx),
-            Some(program) => self.ask("Close this tab?", &[program], window, cx, move |tabs, window, cx| {
-                // It may have moved or exited while the question was open
-                if let Some(index) = tabs.position(view.entity_id()) {
-                    tabs.remove(index, window, cx);
-                }
+        let Some(tab) = self.tabs.get(index) else { return };
+        let (id, running) = (tab.id, tab.running(cx));
+        if running.is_empty() {
+            return self.remove(index, window, cx);
+        }
+        self.ask("Close this tab?", &running, window, cx, move |tabs, window, cx| {
+            // It may have moved or exited while the question was open
+            if let Some(index) = tabs.position(id) {
+                tabs.remove(index, window, cx);
+            }
+        });
+    }
+
+    /// Close the current terminal, asking like `close`.
+    fn close_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let tab = &self.tabs[self.active];
+        if tab.panes.len() == 1 {
+            return self.close(self.active, window, cx);
+        }
+        let id = tab.focused;
+        match self.active().read(cx).session().running() {
+            None => self.remove_pane(id, window, cx),
+            Some(program) => self.ask("Close this pane?", &[program], window, cx, move |tabs, window, cx| {
+                tabs.remove_pane(id, window, cx);
             }),
         }
     }
@@ -175,7 +309,7 @@ impl Tabs {
     /// False if the user has to be asked first; the window then closes from
     /// the answer.
     fn may_close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let running: Vec<_> = self.tabs.iter().filter_map(|t| t.view.read(cx).session().running()).collect();
+        let running: Vec<_> = self.tabs.iter().flat_map(|t| t.running(cx)).collect();
         if running.is_empty() {
             return true;
         }
@@ -210,7 +344,7 @@ impl Tabs {
 
     fn refresh_labels(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         for tab in &mut self.tabs {
-            let label = tab.view.update(cx, |view, _| view.label());
+            let label = tab.view().read(cx).label();
             if tab.label != label {
                 tab.label = label.into();
                 cx.notify();
@@ -242,7 +376,7 @@ impl Tabs {
         };
         let tabs = self.tabs.iter().enumerate().map(|(index, tab)| {
             let active = index == self.active;
-            let id = tab.view.entity_id();
+            let id = tab.id;
             let close = move |tabs: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
                 if let Some(index) = tabs.position(id) {
                     tabs.close(index, window, cx);
@@ -303,6 +437,104 @@ impl Tabs {
                 ),
             )
     }
+
+    fn drag_divider(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        let tree = &mut self.tabs[self.active].tree;
+        let Some((index, divider)) = self.dragging.and_then(|i| Some((i, *tree.dividers().get(i)?))) else { return };
+        let (at, start, length) = match divider.axis {
+            Axis::Horizontal => {
+                let width = self.area.size.width;
+                (position.x, self.area.left() + width * divider.area.x, width * divider.area.w)
+            }
+            Axis::Vertical => {
+                let height = self.area.size.height;
+                (position.y, self.area.top() + height * divider.area.y, height * divider.area.h)
+            }
+        };
+        let least = (MIN_PANE / length).min(0.5);
+        tree.set_ratio(index, ((at - start) / length).clamp(least, 1. - least));
+        cx.notify();
+    }
+
+    fn panes(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let tab = &self.tabs[self.active];
+        let split = tab.panes.len() > 1;
+        let tabs = cx.entity();
+        let panes = tab.tree.panes().into_iter().filter_map(|(id, rect)| {
+            let view = tab.pane(id)?.clone();
+            let line = if id == tab.focused { palette::hsla(palette::CURSOR) } else { rgb(0x334155).into() };
+            Some(
+                div()
+                    .absolute()
+                    .left(relative(rect.x))
+                    .top(relative(rect.y))
+                    .w(relative(rect.w))
+                    .h(relative(rect.h))
+                    // A frame shows which pane has the keyboard
+                    .when(split, |s| s.border_1().border_color(line))
+                    .child(view),
+            )
+        });
+        let cursor = |axis| match axis {
+            Axis::Horizontal => CursorStyle::ResizeLeftRight,
+            Axis::Vertical => CursorStyle::ResizeUpDown,
+        };
+        let dividers = tab.tree.dividers();
+        let dragged = self.dragging.and_then(|i| dividers.get(i)).map(|d| d.axis);
+        let dividers = dividers.into_iter().enumerate().map(|(index, d)| {
+            let handle = div().absolute().occlude().cursor(cursor(d.axis)).debug_selector(move || format!("divider-{index}"));
+            match d.axis {
+                Axis::Horizontal => handle
+                    .left(relative(d.area.x + d.area.w * d.ratio))
+                    .ml(-DIVIDER / 2.)
+                    .w(DIVIDER)
+                    .top(relative(d.area.y))
+                    .h(relative(d.area.h)),
+                Axis::Vertical => handle
+                    .top(relative(d.area.y + d.area.h * d.ratio))
+                    .mt(-DIVIDER / 2.)
+                    .h(DIVIDER)
+                    .left(relative(d.area.x))
+                    .w(relative(d.area.w)),
+            }
+            .on_mouse_down(MouseButton::Left, cx.listener(move |tabs, _, _, cx| {
+                tabs.dragging = Some(index);
+                cx.notify();
+            }))
+        });
+        div()
+            .relative()
+            .flex_1()
+            .min_h(px(0.))
+            .w_full()
+            .child(canvas(move |bounds, _, cx| tabs.update(cx, |t, _| t.area = bounds), |_, _, _, _| {}).absolute().size_full())
+            .children(panes)
+            .children(dividers)
+            // Keeps the mouse away from the terminals during a drag
+            .when_some(dragged, |s, axis| {
+                let stop = |tabs: &mut Self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>| {
+                    tabs.dragging = None;
+                    cx.notify();
+                };
+                s.child(
+                    div()
+                        .absolute()
+                        .size_full()
+                        .occlude()
+                        .cursor(cursor(axis))
+                        .on_mouse_move(cx.listener(|tabs, event: &MouseMoveEvent, _, cx| {
+                            if event.pressed_button == Some(MouseButton::Left) {
+                                tabs.drag_divider(event.position, cx);
+                            } else {
+                                tabs.dragging = None;
+                                cx.notify();
+                            }
+                        }))
+                        .on_mouse_up(MouseButton::Left, cx.listener(stop))
+                        .on_mouse_up_out(MouseButton::Left, cx.listener(stop)),
+                )
+            })
+    }
 }
 
 impl Render for Tabs {
@@ -312,7 +544,13 @@ impl Render for Tabs {
             .flex()
             .flex_col()
             .on_action(cx.listener(|tabs, _: &NewTab, window, cx| tabs.new_tab(window, cx)))
-            .on_action(cx.listener(|tabs, _: &CloseTab, window, cx| tabs.close(tabs.active, window, cx)))
+            .on_action(cx.listener(|tabs, _: &Close, window, cx| tabs.close_pane(window, cx)))
+            .on_action(cx.listener(|tabs, _: &SplitRight, window, cx| tabs.split(Axis::Horizontal, window, cx)))
+            .on_action(cx.listener(|tabs, _: &SplitDown, window, cx| tabs.split(Axis::Vertical, window, cx)))
+            .on_action(cx.listener(|tabs, _: &FocusLeft, window, cx| tabs.focus_neighbor(Direction::Left, window, cx)))
+            .on_action(cx.listener(|tabs, _: &FocusRight, window, cx| tabs.focus_neighbor(Direction::Right, window, cx)))
+            .on_action(cx.listener(|tabs, _: &FocusUp, window, cx| tabs.focus_neighbor(Direction::Up, window, cx)))
+            .on_action(cx.listener(|tabs, _: &FocusDown, window, cx| tabs.focus_neighbor(Direction::Down, window, cx)))
             .on_action(cx.listener(|tabs, _: &NextTab, window, cx| tabs.step(1, window, cx)))
             .on_action(cx.listener(|tabs, _: &PreviousTab, window, cx| tabs.step(-1, window, cx)))
             .on_action(cx.listener(|tabs, action: &SelectTab, window, cx| {
@@ -325,7 +563,7 @@ impl Render for Tabs {
                 }
             }))
             .when(self.tabs.len() > 1, |s| s.child(self.bar(cx)))
-            .child(div().flex_1().min_h(px(0.)).w_full().child(self.active().clone()))
+            .child(self.panes(cx))
     }
 }
 
@@ -367,7 +605,7 @@ mod tests {
     }
 
     fn feed(tabs: &Entity<Tabs>, tab: usize, output: &str, cx: &mut VisualTestContext) {
-        tabs.read_with(cx, |t, cx| t.tabs[tab].view.read(cx).session().feed(output.as_bytes()));
+        tabs.read_with(cx, |t, cx| t.tabs[tab].view().read(cx).session().feed(output.as_bytes()));
         cx.run_until_parked();
     }
 
@@ -418,7 +656,7 @@ mod tests {
         cx.simulate_keystrokes("enter"); // focus went to the third terminal
         assert_eq!(typed(&written, 2), "\r");
         // A program that ends in the background does not steal the tab
-        let first = tabs.read_with(cx, |t, _| t.tabs[0].view.clone());
+        let first = tabs.read_with(cx, |t, _| t.tabs[0].view().clone());
         first.update(cx, |_, cx| cx.emit(TerminalEvent::Exited));
         cx.run_until_parked();
         assert_eq!(state(&tabs, cx), (0, 1));
@@ -499,5 +737,96 @@ mod tests {
         cx.simulate_prompt_answer("Close");
         cx.run_until_parked();
         assert_eq!(state(&tabs, cx), (0, 1));
+    }
+
+    fn focused_pane(tabs: &Entity<Tabs>, cx: &mut VisualTestContext) -> usize {
+        tabs.read_with(cx, |t, _| {
+            let tab = &t.tabs[t.active];
+            tab.panes.iter().position(|p| p.view.entity_id() == tab.focused).unwrap()
+        })
+    }
+
+    #[gpui::test]
+    fn a_syllable_being_composed_stays_in_its_pane(cx: &mut TestAppContext) {
+        let (tabs, written, cx) = open(cx);
+        let compose = |text: &'static str, cx: &mut VisualTestContext| {
+            let view = tabs.read_with(cx, |t, _| t.active().clone());
+            view.update_in(cx, |v, w, cx| v.replace_and_mark_text_in_range(None, text, None, w, cx));
+        };
+        compose("한", cx);
+        cx.simulate_keystrokes("cmd-d");
+        compose("글", cx);
+        cx.simulate_keystrokes("cmd-alt-left enter");
+        assert_eq!((typed(&written, 0), typed(&written, 1)), ("한\r".into(), "글".into()));
+    }
+
+    #[gpui::test]
+    fn splits_share_the_tab_and_give_space_back(cx: &mut TestAppContext) {
+        let (tabs, written, cx) = open(cx);
+        let grid = |pane: usize, cx: &mut VisualTestContext| tabs.read_with(cx, |t, cx| t.tabs[0].panes[pane].view.read(cx).grid());
+        let whole = grid(0, cx);
+        cx.simulate_keystrokes("cmd-d cmd-shift-d");
+        assert_eq!(focused_pane(&tabs, cx), 2);
+        assert!(grid(0, cx).cols < whole.cols / 2 + 1 && grid(0, cx).rows + 1 >= whole.rows);
+        assert!(grid(2, cx).cols < whole.cols / 2 + 1 && grid(2, cx).rows < whole.rows / 2 + 1);
+        cx.simulate_keystrokes("cmd-alt-up");
+        assert_eq!(focused_pane(&tabs, cx), 1);
+        cx.simulate_keystrokes("cmd-alt-left");
+        assert_eq!(focused_pane(&tabs, cx), 0);
+        cx.simulate_keystrokes("cmd-w enter");
+        assert_eq!(typed(&written, 1), "\r");
+        cx.simulate_keystrokes("cmd-w");
+        assert_eq!(grid(0, cx), whole);
+        assert_eq!(state(&tabs, cx), (0, 1));
+    }
+
+    #[gpui::test]
+    fn clicking_a_pane_focuses_it_and_tabs_remember(cx: &mut TestAppContext) {
+        let (tabs, written, cx) = open(cx);
+        cx.simulate_keystrokes("cmd-d");
+        let area = tabs.read_with(cx, |t, _| t.area);
+        cx.simulate_click(area.origin + point(px(40.), px(40.)), Modifiers::default());
+        assert_eq!(focused_pane(&tabs, cx), 0);
+        cx.simulate_keystrokes("cmd-t cmd-1 enter");
+        assert_eq!(focused_pane(&tabs, cx), 0);
+        assert_eq!(typed(&written, 0), "\r");
+        // A program that ends in the other pane does not take the keyboard
+        let other = tabs.read_with(cx, |t, _| t.tabs[0].panes[1].view.clone());
+        other.update(cx, |_, cx| cx.emit(TerminalEvent::Exited));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("enter");
+        assert_eq!(typed(&written, 0), "\r");
+        assert_eq!(state(&tabs, cx), (0, 2));
+    }
+
+    #[gpui::test]
+    fn dividers_can_be_dragged_but_not_past_the_edge(cx: &mut TestAppContext) {
+        let (tabs, written, cx) = open(cx);
+        cx.simulate_keystrokes("cmd-d");
+        // The left program wants every mouse event, but not those of the drag
+        feed(&tabs, 0, "\x1b[?1003h\x1b[?1006h", cx);
+        let from = cx.debug_bounds("divider-0").unwrap().center();
+        let area = tabs.read_with(cx, |t, _| t.area);
+        let ratio = |cx: &mut VisualTestContext| tabs.read_with(cx, |t, _| t.tabs[0].tree.dividers()[0].ratio);
+        cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_move(point(area.left() + area.size.width * 0.25, from.y), MouseButton::Left, Modifiers::default());
+        assert!((ratio(cx) - 0.25).abs() < 0.01);
+        cx.simulate_mouse_move(point(area.left(), from.y), MouseButton::Left, Modifiers::default());
+        assert!((area.size.width * ratio(cx) - MIN_PANE).abs() < px(1.));
+        cx.simulate_mouse_up(point(area.left(), from.y), MouseButton::Left, Modifiers::default());
+        assert_eq!(tabs.read_with(cx, |t, _| t.dragging), None);
+        assert_eq!((typed(&written, 0), typed(&written, 1)), ("".into(), "".into()));
+    }
+
+    #[gpui::test]
+    fn small_panes_are_not_split(cx: &mut TestAppContext) {
+        let (tabs, _, cx) = open(cx);
+        for _ in 0..12 {
+            cx.simulate_keystrokes("cmd-d");
+        }
+        tabs.read_with(cx, |t, cx| {
+            assert!(t.tabs[0].panes.len() < 12);
+            assert!(t.tabs[0].panes.iter().all(|p| p.view.read(cx).grid().cols >= MIN_GRID.cols - 3));
+        });
     }
 }

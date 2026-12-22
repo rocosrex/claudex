@@ -83,6 +83,7 @@ impl Metrics {
 pub enum TerminalEvent {
     TitleChanged,
     Bell,
+    Clicked,
     Exited,
 }
 
@@ -322,6 +323,7 @@ impl TerminalView {
         self.focus.focus(window, cx);
         // Clicking elsewhere ends the composition, as in any macOS text view
         self.commit_preedit(cx);
+        cx.emit(TerminalEvent::Clicked);
         let button = match event.button {
             MouseButton::Left => mouse::LEFT,
             MouseButton::Middle => mouse::MIDDLE,
@@ -365,6 +367,9 @@ impl TerminalView {
             drop(term);
             cx.notify();
             return;
+        }
+        if event.pressed_button.is_some() && self.pressed.is_none() {
+            return; // a drag that began in another pane
         }
         let mode = self.mode();
         let wanted = mode.contains(TermMode::MOUSE_MOTION)

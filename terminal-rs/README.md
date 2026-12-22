@@ -17,18 +17,21 @@ Render to a PNG without touching the screen (needs `--features snapshot`):
 cargo run --features snapshot -- -e claude --snapshot out.png --delay 8000 --type "안녕" --preedit "한"
 ```
 
-## Tabs
+## Tabs and panes
 
 | Keys | Action |
 |---|---|
 | ⌘T | New tab in the current folder, next to the current tab |
-| ⌘W / ⌘⇧W | Close the tab / the window |
+| ⌘D / ⌘⇧D | Split to the right / down |
+| ⌘⌥ arrows | Go to the pane in that direction |
+| ⌘W / ⌘⇧W | Close the pane, or the tab if it is the only one / the window |
 | ⌃Tab, ⌘⇧] / ⌃⇧Tab, ⌘⇧[ | Next / previous tab |
 | ⌘1–⌘8, ⌘9 | Go to that tab, the last tab |
 
 The bar appears with the second tab. A title shows the folder and the program
 running there (`tabs.rs`, `process.rs`); a dot means that a background tab rang
-the bell. Closing a tab or the window asks first if a program is still running.
+the bell. Drag the line between panes to resize them (`tree.rs`). Closing a
+pane, a tab or the window asks first if a program is still running.
 
 ## Hangul
 
@@ -46,6 +49,6 @@ Gothic Neo; D2Coding also works well).
 
 ## Not done yet
 
-Reordering tabs by dragging, splits, settings, clickable links, search, cursor blinking, SSH.
+Reordering tabs by dragging, settings, clickable links, search, cursor blinking, SSH.
 While composing in the middle of a line, the character under the caret is
 covered until the syllable is committed.

@@ -18,6 +18,8 @@ struct Args {
     delay_ms: u64,
     #[cfg(feature = "snapshot")]
     extra_tabs: usize,
+    #[cfg(feature = "snapshot")]
+    splits: usize,
 }
 
 fn parse_args() -> anyhow::Result<Args> {
@@ -39,6 +41,9 @@ fn parse_args() -> anyhow::Result<Args> {
             "--delay" => args.delay_ms = value()?.parse()?,
             #[cfg(feature = "snapshot")]
             "--tabs" => args.extra_tabs = value()?.parse::<usize>()?.saturating_sub(1),
+            // Alternately to the right and down
+            #[cfg(feature = "snapshot")]
+            "--splits" => args.splits = value()?.parse()?,
             other => anyhow::bail!("unknown option {other}\nusage: claudex-terminal [-e COMMAND] [--cwd DIR]"),
         }
     }
@@ -59,7 +64,10 @@ fn main() -> anyhow::Result<()> {
             Menu::new("Shell").items([
                 MenuItem::action("New Tab", NewTab),
                 MenuItem::separator(),
-                MenuItem::action("Close Tab", CloseTab),
+                MenuItem::action("Split Right", SplitRight),
+                MenuItem::action("Split Down", SplitDown),
+                MenuItem::separator(),
+                MenuItem::action("Close", Close),
             ]),
             Menu::new("Edit").items([
                 MenuItem::action("Copy", Copy),
@@ -76,6 +84,11 @@ fn main() -> anyhow::Result<()> {
             Menu::new("Window").items([
                 MenuItem::action("Show Next Tab", NextTab),
                 MenuItem::action("Show Previous Tab", PreviousTab),
+                MenuItem::separator(),
+                MenuItem::action("Select Pane on Left", FocusLeft),
+                MenuItem::action("Select Pane on Right", FocusRight),
+                MenuItem::action("Select Pane Above", FocusUp),
+                MenuItem::action("Select Pane Below", FocusDown),
             ]),
         ]);
 
@@ -88,8 +101,8 @@ fn main() -> anyhow::Result<()> {
         cx.spawn(async move |cx| {
             let window = opening.await?;
             #[cfg(feature = "snapshot")]
-            if let Some(path) = args.snapshot {
-                return snapshot(window, path, args.typed, args.preedit, args.delay_ms, args.extra_tabs, cx).await;
+            if let Some(path) = args.snapshot.clone() {
+                return snapshot(window, path, args, cx).await;
             }
             let _ = window;
             cx.update(|cx| cx.activate(true));
@@ -101,13 +114,20 @@ fn main() -> anyhow::Result<()> {
 }
 
 #[cfg(feature = "snapshot")]
-async fn snapshot(window: WindowHandle<Tabs>, path: PathBuf, typed: Option<String>, preedit: Option<String>, delay_ms: u64, extra_tabs: usize, cx: &mut AsyncApp) -> anyhow::Result<()> {
+async fn snapshot(window: WindowHandle<Tabs>, path: PathBuf, args: Args, cx: &mut AsyncApp) -> anyhow::Result<()> {
+    use claudex_terminal::tree::Axis;
     use std::time::Duration;
+    let Args { typed, preedit, delay_ms, extra_tabs, splits, .. } = args;
     let executor = cx.background_executor().clone();
     let wait = |ms| executor.timer(Duration::from_millis(ms));
     wait(300).await;
     for _ in 0..extra_tabs {
         window.update(cx, |tabs, window, cx| tabs.new_tab(window, cx))?;
+    }
+    for i in 0..splits {
+        let axis = if i % 2 == 0 { Axis::Horizontal } else { Axis::Vertical };
+        window.update(cx, |tabs, window, cx| tabs.split(axis, window, cx))?;
+        wait(500).await;
     }
     wait(delay_ms.max(300)).await;
     let terminal = window.update(cx, |tabs, _, _| tabs.active().clone())?;

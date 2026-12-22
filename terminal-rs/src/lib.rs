@@ -7,4 +7,5 @@ pub mod palette;
 pub mod process;
 pub mod session;
 pub mod tabs;
+pub mod tree;
 pub mod view;
