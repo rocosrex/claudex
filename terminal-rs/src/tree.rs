@@ -1,6 +1,8 @@
 //! How one tab is divided into panes: a tree of splits over the unit square.
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Axis {
     /// Side by side
     Horizontal,
@@ -51,7 +53,7 @@ pub struct Divider {
     pub area: Rect,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Tree<T> {
     Leaf(T),
     Split { axis: Axis, ratio: f32, first: Box<Tree<T>>, second: Box<Tree<T>> },
@@ -85,6 +87,16 @@ impl<T: Copy + PartialEq> Tree<T> {
         };
         *self = rest;
         Some(next)
+    }
+
+    /// The same layout with other leaves.
+    pub fn map<U>(&self, leaf: &impl Fn(T) -> U) -> Tree<U> {
+        match self {
+            Tree::Leaf(value) => Tree::Leaf(leaf(*value)),
+            Tree::Split { axis, ratio, first, second } => {
+                Tree::Split { axis: *axis, ratio: *ratio, first: Box::new(first.map(leaf)), second: Box::new(second.map(leaf)) }
+            }
+        }
     }
 
     pub fn panes(&self) -> Vec<(T, Rect)> {

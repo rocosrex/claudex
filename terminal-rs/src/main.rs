@@ -1,4 +1,5 @@
 use claudex_terminal::session::{GridSize, Session};
+use claudex_terminal::state::State;
 use claudex_terminal::tabs::{self, *};
 use claudex_terminal::view::{self, *};
 use gpui::*;
@@ -8,6 +9,8 @@ use std::path::PathBuf;
 struct Args {
     command: Option<String>,
     cwd: Option<PathBuf>,
+    /// Keep the state here instead of in the default place
+    state: Option<PathBuf>,
     #[cfg(feature = "snapshot")]
     snapshot: Option<PathBuf>,
     #[cfg(feature = "snapshot")]
@@ -34,6 +37,7 @@ fn parse_args() -> anyhow::Result<Args> {
         match flag.as_str() {
             "-e" | "--command" => args.command = Some(value()?),
             "--cwd" => args.cwd = Some(value()?.into()),
+            "--state" => args.state = Some(value()?.into()),
             #[cfg(feature = "snapshot")]
             "--snapshot" => args.snapshot = Some(value()?.into()),
             #[cfg(feature = "snapshot")]
@@ -52,7 +56,7 @@ fn parse_args() -> anyhow::Result<Args> {
             "--find" => args.find = Some(value()?),
             #[cfg(feature = "snapshot")]
             "--close-find" => args.close_find = true,
-            other => anyhow::bail!("unknown option {other}\nusage: claudex-terminal [-e COMMAND] [--cwd DIR]"),
+            other => anyhow::bail!("unknown option {other}\nusage: claudex-terminal [-e COMMAND] [--cwd DIR] [--state FILE]"),
         }
     }
     Ok(args)
@@ -60,7 +64,14 @@ fn parse_args() -> anyhow::Result<Args> {
 
 fn main() -> anyhow::Result<()> {
     let args = parse_args()?;
-    let first = Session::spawn(args.command.clone(), args.cwd.clone(), GridSize { cols: 100, rows: 30 })?;
+    // Started for something specific: neither restore nor replace the usual tabs
+    let specific = args.command.is_some() || args.cwd.is_some();
+    #[cfg(feature = "snapshot")]
+    let specific = specific || args.snapshot.is_some();
+    let store = args.state.clone().or_else(|| if specific { None } else { State::default_path() });
+    let saved = store.as_deref().and_then(State::load);
+    let cwd = args.cwd.clone().or_else(|| saved.as_ref()?.tabs[0].panes[0].directory());
+    let first = Session::spawn(args.command.clone(), cwd, GridSize { cols: 100, rows: 30 })?;
 
     gpui_platform::application().run(move |cx: &mut App| {
         view::bind_keys(cx);
@@ -104,12 +115,26 @@ fn main() -> anyhow::Result<()> {
             ]),
         ]);
 
-        let options = WindowOptions {
+        let mut options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(860.), px(560.)), cx))),
             titlebar: Some(TitlebarOptions { title: Some("Claudex Terminal".into()), ..Default::default() }),
             ..Default::default()
         };
-        let opening = cx.open_window(options, move |window, cx| cx.new(|cx| Tabs::new(first, |cwd, grid| Session::spawn(None, cwd, grid), window, cx)));
+        if let Some(window) = saved.as_ref().and_then(|s| s.window.as_ref()) {
+            window.apply(&mut options, cx);
+        }
+        let opening = cx.open_window(options, move |window, cx| {
+            cx.new(|cx| {
+                let mut tabs = Tabs::new(first, |cwd, grid| Session::spawn(None, cwd, grid), window, cx);
+                if let Some(saved) = &saved {
+                    tabs.restore(saved, window, cx);
+                }
+                if let Some(path) = store {
+                    tabs.save_to(path);
+                }
+                tabs
+            })
+        });
         cx.spawn(async move |cx| {
             let window = opening.await?;
             #[cfg(feature = "snapshot")]

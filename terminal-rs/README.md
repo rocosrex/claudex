@@ -33,6 +33,13 @@ running there (`tabs.rs`, `process.rs`); a dot means that a background tab rang
 the bell. Drag the line between panes to resize them (`tree.rs`). Closing a
 pane, a tab or the window asks first if a program is still running.
 
+## Restoring
+
+Tabs, panes, folders, font sizes and the window's place come back when the app
+opens again (`state.rs`); programs are not restarted. The state is kept in
+`~/Library/Application Support/Claudex Terminal/state.json`. With `-e` or
+`--cwd` it is neither used nor changed, unless `--state FILE` is given.
+
 ## Search
 
 ⌘F searches the output and its history. Return, ↑ or ⌘⇧G goes to the older

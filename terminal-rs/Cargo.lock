@@ -777,6 +777,8 @@ dependencies = [
  "gpui_platform",
  "image",
  "libc",
+ "serde",
+ "serde_json",
  "unicode-normalization",
  "unicode-width",
 ]

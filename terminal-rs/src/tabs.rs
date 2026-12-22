@@ -3,6 +3,7 @@
 
 use crate::palette;
 use crate::session::{GridSize, Session};
+use crate::state::{SavedPane, SavedTab, SavedWindow, State};
 use crate::tree::{Axis, Direction, Tree};
 use crate::view::{Quit, TerminalEvent, TerminalView};
 use alacritty_terminal::event::Event;
@@ -94,6 +95,9 @@ pub struct Tabs {
     area: Bounds<Pixels>,
     /// The divider being dragged
     dragging: Option<usize>,
+    /// Where to keep the state, and what is there already
+    store: Option<PathBuf>,
+    stored: Option<State>,
 }
 
 impl Tabs {
@@ -113,6 +117,8 @@ impl Tabs {
             asking: false,
             area: Bounds::default(),
             dragging: None,
+            store: None,
+            stored: None,
         };
         this.add(first, None, window, cx);
 
@@ -124,13 +130,94 @@ impl Tabs {
         cx.spawn_in(window, async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
-                if this.update_in(cx, |tabs, window, cx| tabs.refresh_labels(window, cx)).is_err() {
+                if this.update_in(cx, |tabs, window, cx| {
+                    tabs.refresh_labels(window, cx);
+                    tabs.save(window, cx);
+                }).is_err() {
                     break;
                 }
             }
         })
         .detach();
         this
+    }
+
+    /// Keep the state in this file from now on.
+    pub fn save_to(&mut self, path: PathBuf) {
+        self.store = Some(path);
+    }
+
+    /// Open the rest of a saved state. The first pane of its first tab is
+    /// expected to be open already.
+    pub fn restore(&mut self, state: &State, window: &mut Window, cx: &mut Context<Self>) {
+        let grid = self.active().read(cx).grid();
+        for (index, saved) in state.tabs.iter().enumerate() {
+            let mut panes = Vec::new();
+            for (number, pane) in saved.panes.iter().enumerate() {
+                if index == 0 && number == 0 {
+                    panes.push(self.tabs[0].panes.remove(0));
+                    panes[0].view.update(cx, |view, cx| view.set_font_size(pane.font_size, cx));
+                    continue;
+                }
+                match (self.open)(pane.directory(), grid) {
+                    Ok(opened) => panes.push(self.pane(opened, Some(pane.font_size), window, cx)),
+                    Err(error) => {
+                        eprintln!("could not restore all terminals: {error:#}");
+                        break;
+                    }
+                }
+            }
+            if panes.is_empty() {
+                break;
+            }
+            let ids: Vec<_> = panes.iter().map(|p| p.view.entity_id()).collect();
+            let mut tree = saved.tree.clone();
+            for missing in ids.len()..saved.panes.len() {
+                tree.remove(missing);
+            }
+            let tree = tree.map(&|pane| ids[pane]);
+            let focused = ids.get(saved.focused).copied().unwrap_or(ids[0]);
+            if index == 0 {
+                let tab = &mut self.tabs[0];
+                (tab.panes, tab.tree, tab.focused) = (panes, tree, focused);
+            } else {
+                let id = self.next_id;
+                self.next_id += 1;
+                self.tabs.push(Tab { id, panes, tree, focused, label: SharedString::default(), bell: false });
+            }
+        }
+        self.select(state.active.min(self.tabs.len() - 1), window, cx);
+    }
+
+    fn state(&self, window: &Window, cx: &App) -> State {
+        let tabs = self.tabs.iter().map(|tab| {
+            let position = |id: EntityId| tab.panes.iter().position(|p| p.view.entity_id() == id).unwrap_or(0);
+            let panes = tab.panes.iter().map(|pane| {
+                let view = pane.view.read(cx);
+                SavedPane { directory: view.session().working_directory(), font_size: view.font_size() }
+            });
+            SavedTab { tree: tab.tree.map(&position), panes: panes.collect(), focused: position(tab.focused) }
+        });
+        State { window: Some(SavedWindow::new(window, cx)), active: self.active, tabs: tabs.collect() }
+    }
+
+    /// Write the state if it changed.
+    fn save(&mut self, window: &Window, cx: &App) {
+        let Some(path) = &self.store else { return };
+        let state = self.state(window, cx);
+        if self.stored.as_ref() != Some(&state) {
+            if let Err(error) = state.save(path) {
+                eprintln!("could not save {}: {error:#}", path.display());
+            }
+            self.stored = Some(state);
+        }
+    }
+
+    /// Closing the window keeps its tabs for the next time.
+    fn close_window(&mut self, window: &mut Window, cx: &App) {
+        self.save(window, cx);
+        self.store = None;
+        window.remove_window();
     }
 
     /// The terminal that has the keyboard.
@@ -254,8 +341,7 @@ impl Tabs {
 
     fn remove(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         if self.tabs.len() == 1 {
-            window.remove_window(); // main() quits with the last window
-            return;
+            return self.close_window(window, cx); // main() quits with the last window
         }
         self.tabs.remove(index);
         let next = if index < self.active { self.active - 1 } else { self.active };
@@ -311,9 +397,10 @@ impl Tabs {
     fn may_close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let running: Vec<_> = self.tabs.iter().flat_map(|t| t.running(cx)).collect();
         if running.is_empty() {
+            self.save(window, cx);
             return true;
         }
-        self.ask("Close the window?", &running, window, cx, |_, window, _| window.remove_window());
+        self.ask("Close the window?", &running, window, cx, |tabs, window, cx| tabs.close_window(window, cx));
         false
     }
 
@@ -559,7 +646,7 @@ impl Render for Tabs {
             }))
             .on_action(cx.listener(|tabs, _: &Quit, window, cx| {
                 if tabs.may_close_window(window, cx) {
-                    window.remove_window();
+                    tabs.close_window(window, cx);
                 }
             }))
             .when(self.tabs.len() > 1, |s| s.child(self.bar(cx)))
@@ -830,5 +917,49 @@ mod tests {
             assert!(t.tabs[0].panes.len() < 12);
             assert!(t.tabs[0].panes.iter().all(|p| p.view.read(cx).grid().cols >= MIN_GRID.cols - 3));
         });
+    }
+
+    #[gpui::test]
+    fn tabs_and_panes_are_restored(cx: &mut TestAppContext) {
+        let path = std::env::temp_dir().join(format!("claudex-tabs-{}.json", std::process::id()));
+        let (tabs, _, cx) = open(cx);
+        tabs.update(cx, |t, _| t.save_to(path.clone()));
+        cx.simulate_keystrokes("cmd-d cmd-shift-d cmd-= cmd-alt-left cmd-t cmd-t cmd-d cmd-1");
+        tabs.update(cx, |t, _| t.tabs[0].tree.set_ratio(0, 0.3));
+        let before = tabs.update_in(cx, |t, window, cx| t.state(window, cx));
+        cx.simulate_keystrokes("cmd-q");
+        cx.run_until_parked();
+        assert!(cx.windows().is_empty());
+
+        let saved = State::load(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(saved, before);
+        assert_eq!((saved.active, saved.tabs.len(), saved.tabs[0].panes.len(), saved.tabs[0].focused), (0, 3, 3, 0));
+
+        let (tabs, written, cx) = open(cx);
+        tabs.update_in(cx, |t, window, cx| t.restore(&saved, window, cx));
+        cx.run_until_parked();
+        assert_eq!(tabs.update_in(cx, |t, window, cx| t.state(window, cx)).tabs, saved.tabs);
+        assert_eq!(written.borrow().len(), 6);
+        // The keyboard is where it was, and restored panes close as usual
+        cx.simulate_keystrokes("enter cmd-alt-right enter cmd-w");
+        assert_eq!((typed(&written, 0), typed(&written, 1)), ("\r".into(), "\r".into()));
+        assert_eq!(tabs.read_with(cx, |t, _| t.tabs[0].panes.len()), 2);
+    }
+
+    #[gpui::test]
+    fn terminals_that_fail_to_open_are_left_out(cx: &mut TestAppContext) {
+        let (tabs, _, cx) = open(cx);
+        cx.simulate_keystrokes("cmd-d cmd-shift-d cmd-t");
+        let saved = tabs.update_in(cx, |t, window, cx| t.state(window, cx));
+        cx.simulate_keystrokes("cmd-q");
+        let (tabs, _, cx) = open(cx);
+        tabs.update_in(cx, |t, window, cx| {
+            t.open = Box::new(|_, _| anyhow::bail!("no more terminals"));
+            t.restore(&saved, window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(state(&tabs, cx), (0, 1));
+        assert_eq!(tabs.read_with(cx, |t, _| t.tabs[0].tree.panes().len()), 1);
     }
 }

@@ -349,7 +349,7 @@ impl TerminalView {
         self.type_bytes(vec![0x0c], cx);
     }
 
-    fn set_font_size(&mut self, size: f32, cx: &mut Context<Self>) {
+    pub fn set_font_size(&mut self, size: f32, cx: &mut Context<Self>) {
         self.font_size = size.clamp(8., 40.);
         cx.notify();
     }
