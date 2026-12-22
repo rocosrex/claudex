@@ -1,6 +1,6 @@
 'use strict';
 
-const { app, BrowserWindow, ipcMain, dialog, safeStorage, shell, clipboard } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, safeStorage, shell, clipboard, screen } = require('electron');
 const { autoUpdater } = require('electron-updater');
 const path = require('path');
 const fs = require('fs');
@@ -205,12 +205,70 @@ function loadWindowState() {
 
 function saveWindowState() {
   if (!mainWindow || mainWindow.isDestroyed()) return;
-  const bounds = mainWindow.getBounds();
-  const isMaximized = mainWindow.isMaximized();
+  // While compact, remember the full-size window, not the narrow one
+  const bounds = compactState
+    ? { ...mainWindow.getBounds(), width: compactState.bounds.width }
+    : mainWindow.getBounds();
+  const isMaximized = compactState ? compactState.isMaximized : mainWindow.isMaximized();
   try {
     fs.writeFileSync(windowStatePath, JSON.stringify({ ...bounds, isMaximized }));
   } catch (e) { /* ignore */ }
 }
+
+// --- Compact Window (main pane collapsed, only the project navigation left) ---
+
+const MIN_WINDOW_WIDTH = 1000;
+const MIN_WINDOW_HEIGHT = 600;
+const MIN_COMPACT_WIDTH = 180;
+
+let compactState = null; // { bounds, isMaximized } of the full-size window
+
+function enterCompactWindow(width) {
+  if (!mainWindow || mainWindow.isDestroyed()) return false;
+  if (mainWindow.isFullScreen()) return false; // bounds are fixed in full screen
+  if (compactState) return true;
+
+  const bounds = mainWindow.getBounds();
+  compactState = { bounds, isMaximized: mainWindow.isMaximized() };
+  const compactWidth = Math.max(MIN_COMPACT_WIDTH, Math.round(Number(width) || 240));
+  mainWindow.setMinimumSize(MIN_COMPACT_WIDTH, MIN_WINDOW_HEIGHT);
+  mainWindow.setBounds({ ...bounds, width: compactWidth });
+  mainWindow.setMaximizable(false);
+  mainWindow.setFullScreenable(false);
+  return true;
+}
+
+function exitCompactWindow() {
+  if (!mainWindow || mainWindow.isDestroyed() || !compactState) return;
+  const { bounds: full } = compactState;
+  compactState = null;
+
+  // Keep where the user put the compact window, but stay on screen if it moved
+  const bounds = { ...mainWindow.getBounds(), width: full.width };
+  if (bounds.x !== full.x) {
+    const { workArea } = screen.getDisplayMatching(mainWindow.getBounds());
+    bounds.width = Math.max(MIN_WINDOW_WIDTH, Math.min(bounds.width, workArea.width));
+    bounds.x = Math.max(workArea.x, Math.min(bounds.x, workArea.x + workArea.width - bounds.width));
+  }
+  mainWindow.setMaximizable(true);
+  mainWindow.setFullScreenable(true);
+  mainWindow.setBounds(bounds);
+  mainWindow.setMinimumSize(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT);
+}
+
+// Returns whether the window is compact afterwards
+ipcMain.handle('window:setCompact', (_, compact, width) => {
+  if (compact) return enterCompactWindow(width);
+  exitCompactWindow();
+  return false;
+});
+
+// Returns the resulting state
+ipcMain.handle('window:setAlwaysOnTop', (_, onTop) => {
+  if (!mainWindow || mainWindow.isDestroyed()) return false;
+  mainWindow.setAlwaysOnTop(!!onTop);
+  return mainWindow.isAlwaysOnTop();
+});
 
 // --- Database Init ---
 
@@ -229,8 +287,8 @@ function createWindow() {
     height: state.height,
     x: state.x,
     y: state.y,
-    minWidth: 1000,
-    minHeight: 600,
+    minWidth: MIN_WINDOW_WIDTH,
+    minHeight: MIN_WINDOW_HEIGHT,
     titleBarStyle: 'hiddenInset',
     backgroundColor: '#0f172a',
     webPreferences: {
@@ -265,7 +323,11 @@ function createWindow() {
     saveWindowState();
   });
 
+  // The recovery page needs the full-size window
+  mainWindow.webContents.on('render-process-gone', () => exitCompactWindow());
+
   mainWindow.on('closed', () => {
+    compactState = null;
     mainWindow = null;
   });
 }

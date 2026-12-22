@@ -89,6 +89,7 @@ Screenshots → `/tmp/claudex-shots/` (override `SCREENSHOT_DIR`).
 npm test                                                    # unit tests (node --test), no app launch
 node .claude/skills/run-claudex/selection-copy-test.mjs     # Option+drag selection survives + Cmd+C
 node .claude/skills/run-claudex/tui-copy-test.mjs           # TUI-owned drag: OSC 52, Cmd+C, out-of-bounds, Mouse toggle
+node .claude/skills/run-claudex/main-pane-toggle-test.mjs   # collapse/expand main pane (isolated data dir)
 ```
 
 `npm test` covers the pure helpers in `terminal-clipboard.js` and

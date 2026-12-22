@@ -48,6 +48,9 @@ export class Sidebar {
   constructor() {
     this.container = null;
     this.onNavigate = null; // set by App
+    this.onToggleMainPane = null; // set by App
+    this.onShowMainPane = null; // set by App
+    this.onToggleAlwaysOnTop = null; // set by App
     this.expandedProjects = new Set();
     this.expandedFolders = new Set();
     // Per-directory listings: Map<cacheKey, entries[]>
@@ -64,6 +67,12 @@ export class Sidebar {
     el.className = 'sidebar';
     el.innerHTML = `
       <div class="titlebar-drag pt-10 px-4 pb-2">
+        <button class="sidebar-title-btn btn-toggle-main-pane titlebar-no-drag">
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><rect x="1.5" y="2.5" width="13" height="11" rx="2"/><path d="M6 2.5v11"/></svg>
+        </button>
+        <button class="sidebar-title-btn btn-always-on-top titlebar-no-drag">
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path class="pin-body" d="M5.5 2h5M6.25 2v4.5L4 9.5h8L9.75 6.5V2"/><path d="M8 9.5V14"/></svg>
+        </button>
         <div class="flex items-center gap-2 titlebar-no-drag">
           <img src="../assets/claudex.svg" alt="Claudex" class="w-8 h-8 rounded-lg" style="object-fit:contain;">
           <h1 class="text-lg font-semibold text-slate-100">Claudex</h1>
@@ -124,7 +133,33 @@ export class Sidebar {
     return el;
   }
 
+  // Reflect whether the main pane on the right is collapsed
+  setMainPaneCollapsed(collapsed) {
+    const btn = this.container.querySelector('.btn-toggle-main-pane');
+    const label = collapsed ? 'Show Main Pane' : 'Hide Main Pane';
+    btn.title = `${label} (⌘B)`;
+    btn.setAttribute('aria-label', label);
+    btn.setAttribute('aria-expanded', String(!collapsed));
+  }
+
+  setAlwaysOnTop(onTop) {
+    const btn = this.container.querySelector('.btn-always-on-top');
+    btn.classList.toggle('active', onTop);
+    btn.title = `Always on Top: ${onTop ? 'On' : 'Off'}`;
+    btn.setAttribute('aria-label', 'Always on Top');
+    btn.setAttribute('aria-pressed', String(onTop));
+  }
+
   setupEvents() {
+    this.setAlwaysOnTop(false);
+    this.container.querySelector('.btn-always-on-top').addEventListener('click', () => {
+      this.onToggleAlwaysOnTop?.();
+    });
+    this.setMainPaneCollapsed(false);
+    this.container.querySelector('.btn-toggle-main-pane').addEventListener('click', () => {
+      this.onToggleMainPane?.();
+    });
+
     // Navigation items
     this.container.querySelectorAll('.sidebar-nav-item').forEach(item => {
       item.addEventListener('click', () => {
@@ -146,12 +181,14 @@ export class Sidebar {
 
     // Terminal settings
     this.container.querySelector('.btn-terminal-settings').addEventListener('click', () => {
+      this.onShowMainPane?.();
       const modal = new TerminalSettingsModal();
       modal.open();
     });
 
     // Open source licenses
     this.container.querySelector('.btn-open-source-licenses').addEventListener('click', () => {
+      this.onShowMainPane?.();
       this._openLicensesModal();
     });
 
