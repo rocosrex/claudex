@@ -1,6 +1,9 @@
 //! The terminal view: drawing, keyboard, macOS input method and mouse.
 
 use crate::frame::Frame;
+use crate::field::{Field, FieldEvent};
+use crate::search::{self, Match};
+use crate::transcript::{self, State as Transcript};
 use crate::session::{GridSize, Session};
 use crate::palette::hsla as color;
 use crate::{hangul, keys, mouse, palette};
@@ -8,17 +11,21 @@ use alacritty_terminal::event::{Event, WindowSize};
 use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Column, Point as GridPoint, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
-use alacritty_terminal::term::{TermMode, viewport_to_point};
+use alacritty_terminal::term::{Term, TermMode, viewport_to_point};
 use alacritty_terminal::vte::ansi::CursorShape;
 use futures::StreamExt;
 use futures::channel::mpsc::UnboundedReceiver;
+use gpui::prelude::FluentBuilder;
 use gpui::*;
 use std::ops::Range;
+use std::time::Duration;
 
-actions!(terminal, [Copy, Paste, SelectAll, ClearScrollback, FontLarger, FontSmaller, FontReset, Quit]);
+actions!(terminal, [Copy, Paste, SelectAll, ClearScrollback, FontLarger, FontSmaller, FontReset, Find, FindNewer, FindOlder, Quit]);
 
 const PADDING: f32 = 8.;
 const DEFAULT_FONT_SIZE: f32 = 13.;
+/// Rows at the top that the search bar may hide
+const COVERED_ROWS: usize = 4;
 
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
@@ -30,6 +37,9 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-+", FontLarger, None),
         KeyBinding::new("cmd--", FontSmaller, None),
         KeyBinding::new("cmd-0", FontReset, None),
+        KeyBinding::new("cmd-f", Find, None),
+        KeyBinding::new("cmd-g", FindNewer, None),
+        KeyBinding::new("cmd-shift-g", FindOlder, None),
         KeyBinding::new("cmd-q", Quit, None),
     ]);
 }
@@ -95,6 +105,33 @@ struct Preedit {
     selected: Range<usize>, // UTF-16
 }
 
+/// The current match is the terminal's selection, which stays with its text
+/// when the output scrolls.
+struct Search {
+    field: Entity<Field>,
+    /// The keyboard is in the field, not in the terminal
+    typing: bool,
+    matches: Vec<Match>,
+    current: Option<usize>,
+    /// How far the terminal was scrolled back when the search began
+    origin: usize,
+    /// The user chose the current match, so a longer query starts from it
+    stepped: bool,
+    recount: bool,
+    screen_only: bool,
+    _events: Subscription,
+}
+
+impl Search {
+    fn status(&self) -> String {
+        match self.current {
+            _ if self.matches.is_empty() => "No results".into(),
+            Some(i) => format!("{}/{}", i + 1, self.matches.len()),
+            None => self.matches.len().to_string(),
+        }
+    }
+}
+
 pub struct TerminalView {
     session: Session,
     focus: FocusHandle,
@@ -110,13 +147,21 @@ pub struct TerminalView {
     scroll_rest: f32,
     /// Title set by a program, and the process that was in front at the time
     title: Option<(Option<i32>, String)>,
+    search: Option<Search>,
+    last_query: Option<Entity<Field>>,
+    transcript: Transcript,
+    #[cfg(test)]
+    pretend_claude: bool,
 }
 
 impl EventEmitter<TerminalEvent> for TerminalView {}
 
 impl Focusable for TerminalView {
-    fn focus_handle(&self, _: &App) -> FocusHandle {
-        self.focus.clone()
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        match &self.search {
+            Some(search) if search.typing => search.field.focus_handle(cx),
+            _ => self.focus.clone(),
+        }
     }
 }
 
@@ -150,6 +195,11 @@ impl TerminalView {
             pressed: None,
             scroll_rest: 0.,
             title: None,
+            search: None,
+            last_query: None,
+            transcript: Transcript::Closed,
+            #[cfg(test)]
+            pretend_claude: false,
         }
     }
 
@@ -189,6 +239,9 @@ impl TerminalView {
     /// Another tab is taking over the keyboard and mouse.
     pub fn leave(&mut self, cx: &mut Context<Self>) {
         self.commit_preedit(cx);
+        if let Some(search) = &self.search {
+            search.field.update(cx, |field, _| field.commit());
+        }
         self.selecting = false;
         self.pressed = None;
     }
@@ -199,7 +252,10 @@ impl TerminalView {
 
     fn on_event(&mut self, event: Event, cx: &mut Context<Self>) {
         match event {
-            Event::Wakeup => cx.notify(),
+            Event::Wakeup => {
+                self.recount_soon(cx);
+                cx.notify();
+            }
             Event::PtyWrite(text) => self.session.write(text.into_bytes()),
             Event::Title(title) => {
                 let title = hangul::compose(title.trim()).into_owned();
@@ -243,7 +299,10 @@ impl TerminalView {
         cx.notify();
     }
 
-    fn on_key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.focus.is_focused(window) {
+            return; // typed into the search field
+        }
         // While composing, macOS offers the key to the input method first and
         // only sends it here if the input method did not use it.
         if let Some(bytes) = keys::encode(&event.keystroke, self.mode()) {
@@ -295,6 +354,281 @@ impl TerminalView {
         cx.notify();
     }
 
+    // --- search ---
+
+    fn open_search(&mut self, _: &Find, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_preedit(cx);
+        if self.search.is_none() {
+            let field = self.last_query.take().unwrap_or_else(|| cx.new(Field::new));
+            let events = cx.subscribe_in(&field, window, |view, _, event, window, cx| match event {
+                FieldEvent::Changed => view.search_changed(cx),
+                FieldEvent::Older => view.step(true, cx),
+                FieldEvent::Newer => view.step(false, cx),
+                FieldEvent::Closed => view.close_search(window, cx),
+            });
+            let origin = self.session.term.lock().grid().display_offset();
+            let search = Search { origin, stepped: false, field, typing: true, matches: Vec::new(), current: None, recount: false, screen_only: false, _events: events };
+            self.search = Some(search);
+            self.search_changed(cx);
+            self.open_transcript(cx);
+        }
+        self.focus_search(window, cx);
+        if let Some(search) = &self.search {
+            search.field.update(cx, |field, cx| field.select_all(cx));
+        }
+    }
+
+    #[cfg(feature = "snapshot")]
+    pub fn find(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_search(&Find, window, cx);
+        let field = self.search.as_ref().map(|s| s.field.clone());
+        field.inspect(|f| f.update(cx, |f, cx| f.replace_text_in_range(None, text, window, cx)));
+    }
+
+    fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(search) = &mut self.search {
+            search.typing = true;
+            search.field.focus_handle(cx).focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn close_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(search) = self.search.take() {
+            self.last_query = Some(search.field);
+        }
+        self.leave_transcript(cx);
+        self.focus.focus(window, cx);
+        cx.notify();
+    }
+
+    /// Where the current match starts, if the selection still is one.
+    fn find_all(&mut self, cx: &App) -> Option<GridPoint> {
+        let search = self.search.as_mut()?;
+        let query = search.field.read(cx).text();
+        let term = self.session.term.lock();
+        search.screen_only = term.mode().contains(TermMode::ALT_SCREEN);
+        search.matches = search::find(&term, &query, transcript::start(&term), term.bottommost_line());
+        let start = term.selection.as_ref().and_then(|s| s.to_range(&term)).map(|range| range.start);
+        search.current = search.matches.iter().position(|m| Some(m.start) == start);
+        start
+    }
+
+    /// Take the closest match above where the search began: the newest output
+    /// is usually what matters. Not above the current match, because "하" on the
+    /// way to "한" may have matched somewhere else entirely.
+    fn search_changed(&mut self, cx: &mut Context<Self>) {
+        let start = self.find_all(cx);
+        let Some(search) = &self.search else { return };
+        let from = start.filter(|_| search.stepped).unwrap_or_else(|| {
+            let term = self.session.term.lock();
+            GridPoint::new(term.bottommost_line() - search.origin, term.last_column())
+        });
+        let last = search.matches.len().checked_sub(1);
+        let index = search.matches.iter().rposition(|m| m.start <= from).or(last);
+        self.show_match(index, cx);
+    }
+
+    fn step(&mut self, older: bool, cx: &mut Context<Self>) {
+        let start = self.find_all(cx);
+        let (top, bottom) = self.viewport();
+        let Some(search) = &mut self.search else { return };
+        search.stepped = true;
+        let last = search.matches.len().checked_sub(1);
+        let index = if older {
+            let from = start.unwrap_or(bottom);
+            search.matches.iter().rposition(|m| m.start < from).or(last)
+        } else {
+            let from = start.unwrap_or(top);
+            search.matches.iter().position(|m| m.start > from).or(last.map(|_| 0))
+        };
+        self.show_match(index, cx);
+    }
+
+    /// First and last visible cell.
+    fn viewport(&self) -> (GridPoint, GridPoint) {
+        let term = self.session.term.lock();
+        let top = viewport_to_point(term.grid().display_offset(), GridPoint::new(0, Column(0)));
+        (top, GridPoint::new(top.line + term.screen_lines() - 1, term.last_column()))
+    }
+
+    fn show_match(&mut self, index: Option<usize>, cx: &mut Context<Self>) {
+        cx.notify();
+        let Some(search) = &mut self.search else { return };
+        search.current = index;
+        let mut term = self.session.term.lock();
+        let Some(found) = index.map(|i| search.matches[i]) else {
+            term.selection = None;
+            return;
+        };
+        let mut selection = Selection::new(SelectionType::Simple, found.start, Side::Left);
+        selection.update(found.end, Side::Right);
+        term.selection = Some(selection);
+        let offset = term.grid().display_offset() as i32;
+        let (row, rows) = (found.start.line.0 + offset, term.screen_lines() as i32);
+        if row < COVERED_ROWS as i32 || row >= rows {
+            term.scroll_display(Scroll::Delta(rows / 2 - row));
+        }
+    }
+
+    /// Output arrives in bursts; counting matches in all of it can wait.
+    fn recount_soon(&mut self, cx: &mut Context<Self>) {
+        let Some(search) = self.search.as_mut().filter(|s| !s.recount) else { return };
+        search.recount = true;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(300)).await;
+            this.update(cx, |view, cx| {
+                view.find_all(cx);
+                let Some(search) = &mut view.search else { return };
+                search.recount = false;
+                // The first results came in after the query was typed
+                if search.current.is_none() && !search.stepped {
+                    view.search_changed(cx);
+                }
+                cx.notify();
+            })
+        })
+        .detach();
+    }
+
+    fn in_claude(&self) -> bool {
+        #[cfg(test)]
+        if self.pretend_claude {
+            return true;
+        }
+        self.session.running().as_deref() == Some(transcript::PROGRAM)
+    }
+
+    /// Full screen, and whether the transcript view is showing.
+    fn transcript_screen(&self) -> (bool, bool) {
+        let term = self.session.term.lock();
+        (term.mode().contains(TermMode::ALT_SCREEN), transcript::is_showing(&term))
+    }
+
+    /// Have Claude Code write the conversation where it can be searched. If it
+    /// does not react as expected, only the visible screen is searched.
+    fn open_transcript(&mut self, cx: &mut Context<Self>) {
+        let (full_screen, showing) = self.transcript_screen();
+        if self.transcript != Transcript::Closed || !full_screen || !self.in_claude() {
+            return;
+        }
+        self.transcript = Transcript::Opening;
+        if !showing {
+            self.session.write(transcript::TOGGLE.to_vec());
+        }
+        cx.spawn(async move |this, cx| {
+            let mut open = Self::wait_for_screen(&this, cx, |full_screen, showing| full_screen && showing).await;
+            if open {
+                this.update(cx, |view, _| view.session.write(transcript::EXPORT.to_vec()))?;
+                open = Self::wait_for_screen(&this, cx, |full_screen, showing| !full_screen && showing).await;
+            }
+            this.update(cx, |view, cx| {
+                view.transcript = if open { Transcript::Open } else { Transcript::Closed };
+                if view.search.is_none() {
+                    view.leave_transcript(cx); // closed in the meantime
+                } else if view.search.as_ref().is_some_and(|s| !s.stepped) {
+                    view.search_changed(cx);
+                }
+                cx.notify();
+            })
+        })
+        .detach_and_log_err(cx);
+    }
+
+    fn leave_transcript(&mut self, cx: &mut Context<Self>) {
+        if self.transcript != Transcript::Open {
+            return;
+        }
+        self.transcript = Transcript::Closed;
+        // The user may have left it already, or quit the program
+        if self.transcript_screen() != (false, true) || !self.in_claude() {
+            return;
+        }
+        self.transcript = Transcript::Leaving;
+        {
+            let mut term = self.session.term.lock();
+            transcript::tag(&mut term);
+            term.scroll_display(Scroll::Bottom);
+        }
+        self.session.write(transcript::LEAVE.to_vec());
+        cx.spawn(async move |this, cx| {
+            Self::wait_for_screen(&this, cx, |full_screen, showing| full_screen && !showing).await;
+            this.update(cx, |view, cx| {
+                view.transcript = Transcript::Closed;
+                if view.search.is_some() {
+                    view.open_transcript(cx); // opened again in the meantime
+                }
+            })
+        })
+        .detach_and_log_err(cx);
+    }
+
+    /// False if the screen does not get there within a few seconds.
+    async fn wait_for_screen(this: &WeakEntity<Self>, cx: &mut AsyncApp, ready: impl Fn(bool, bool) -> bool) -> bool {
+        for _ in 0..150 {
+            match this.update(cx, |view, _| view.transcript_screen()) {
+                Ok((full_screen, showing)) if ready(full_screen, showing) => return true,
+                Ok(_) => cx.background_executor().timer(Duration::from_millis(20)).await,
+                Err(_) => return false,
+            }
+        }
+        false
+    }
+
+    fn search_bar(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let search = self.search.as_ref()?;
+        let empty = search.field.read(cx).text().is_empty();
+        let button = |id: &'static str, text: &'static str| {
+            div()
+                .id(id)
+                .flex_none()
+                .size(px(20.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(4.))
+                .hover(|s| s.bg(rgb(0x64748b)))
+                .child(text)
+        };
+        let bar = div()
+            .debug_selector(|| "search".into())
+            .absolute()
+            .top(px(6.))
+            .right(px(6.))
+            .w(px(340.))
+            .max_w(relative(0.95))
+            .h(px(34.))
+            .px(px(6.))
+            .gap(px(4.))
+            .flex()
+            .items_center()
+            .rounded(px(6.))
+            .bg(rgb(0x1e293b))
+            .border_1()
+            .border_color(if search.typing { color(palette::CURSOR) } else { rgb(0x475569).into() })
+            .text_size(px(13.))
+            .text_color(color(palette::FOREGROUND))
+            .occlude()
+            .cursor(CursorStyle::Arrow)
+            .on_any_mouse_down(cx.listener(|view, _, window, cx| {
+                view.focus_search(window, cx);
+                cx.emit(TerminalEvent::Clicked);
+            }))
+            .child(div().flex_1().min_w(px(0.)).h_full().child(search.field.clone()))
+            .child(div().flex_none().text_size(px(11.)).text_color(rgb(0x94a3b8)).child(match (empty, search.screen_only) {
+                _ if self.transcript == Transcript::Opening => "Loading…".into(),
+                // Full-screen programs keep their history to themselves
+                (true, true) => "Visible screen only".to_string(),
+                (true, false) => "Find".into(),
+                (false, true) => format!("{} on screen", search.status()),
+                (false, false) => search.status(),
+            }))
+            .child(button("older", "↑").on_click(cx.listener(|view, _, _, cx| view.step(true, cx))))
+            .child(button("newer", "↓").on_click(cx.listener(|view, _, _, cx| view.step(false, cx))))
+            .child(button("close-search", "×").on_click(cx.listener(|view, _, window, cx| view.close_search(window, cx))));
+        Some(bar)
+    }
+
     // --- mouse ---
 
     fn cell_at(&self, position: Point<Pixels>) -> (usize, usize, Side) {
@@ -320,6 +654,9 @@ impl TerminalView {
     }
 
     fn on_mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(search) = &mut self.search {
+            search.typing = false;
+        }
         self.focus.focus(window, cx);
         // Clicking elsewhere ends the composition, as in any macOS text view
         self.commit_preedit(cx);
@@ -589,24 +926,47 @@ fn block_element(text: &str) -> Option<Vec<[f32; 4]>> {
     })
 }
 
+/// Row, column and width of each match in view. Found again for every frame,
+/// so that the marks never lag behind scrolling output.
+fn visible_matches<T>(term: &Term<T>, query: &str) -> Vec<(usize, usize, usize)> {
+    let top = viewport_to_point(term.grid().display_offset(), GridPoint::new(0, Column(0))).line;
+    let bottom = top + term.screen_lines() - 1;
+    let mut spans = Vec::new();
+    for found in search::find(term, query, top, bottom) {
+        let mut line = found.start.line.max(top);
+        while line <= found.end.line.min(bottom) {
+            let from = if line == found.start.line { found.start.column.0 } else { 0 };
+            let to = if line == found.end.line { found.end.column.0 } else { term.columns() - 1 };
+            spans.push(((line.0 - top.0) as usize, from, to + 1 - from));
+            line += 1i32;
+        }
+    }
+    spans
+}
+
 fn paint(view: &Entity<TerminalView>, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
     let focus = view.read(cx).focus.clone();
     window.handle_input(&focus, ElementInputHandler::new(bounds, view.clone()), cx);
     let focused = focus.is_focused(window) && window.is_window_active();
 
-    let (frame, metrics, fonts, preedit) = {
+    let (frame, metrics, fonts, preedit, matches) = {
         let v = view.read(cx);
         let Some(metrics) = v.metrics else { return };
-        let frame = Frame::new(&*v.session.term.lock());
-        (frame, metrics, v.fonts.clone(), v.preedit.clone())
+        let term = v.session.term.lock();
+        let query = v.search.as_ref().map(|s| s.field.read(cx).text());
+        (Frame::new(&*term), metrics, v.fonts.clone(), v.preedit.clone(), query.map(|q| visible_matches(&term, &q)))
     };
     let p = Painter { fonts: &fonts, metrics, origin: bounds.origin };
 
     for f in &frame.fills {
         window.paint_quad(fill(p.rect(f.row, f.col, f.width), color(f.color)));
     }
+    for &(row, col, width) in matches.iter().flatten() {
+        window.paint_quad(fill(p.rect(row, col, width), rgba(palette::MATCH)));
+    }
+    let selection = if matches.is_some() { palette::CURRENT_MATCH } else { palette::SELECTION };
     for &(row, col, width) in &frame.selection {
-        window.paint_quad(fill(p.rect(row, col, width), rgba(palette::SELECTION)));
+        window.paint_quad(fill(p.rect(row, col, width), rgba(selection)));
     }
 
     let accent = color(palette::CURSOR);
@@ -687,6 +1047,7 @@ impl Render for TerminalView {
         let view = cx.entity();
         let layout_view = view.clone();
         div()
+            .relative()
             .size_full()
             .p(px(PADDING))
             .bg(color(palette::BACKGROUND))
@@ -698,6 +1059,9 @@ impl Render for TerminalView {
             .on_action(cx.listener(Self::paste))
             .on_action(cx.listener(Self::select_all))
             .on_action(cx.listener(Self::clear))
+            .on_action(cx.listener(Self::open_search))
+            .on_action(cx.listener(|v, _: &FindOlder, _, cx| v.step(true, cx)))
+            .on_action(cx.listener(|v, _: &FindNewer, _, cx| v.step(false, cx)))
             .on_action(cx.listener(|v, _: &FontLarger, _, cx| v.set_font_size(v.font_size + 1., cx)))
             .on_action(cx.listener(|v, _: &FontSmaller, _, cx| v.set_font_size(v.font_size - 1., cx)))
             .on_action(cx.listener(|v, _: &FontReset, _, cx| v.set_font_size(DEFAULT_FONT_SIZE, cx)))
@@ -717,6 +1081,7 @@ impl Render for TerminalView {
                 )
                 .size_full(),
             )
+            .when_some(self.search_bar(cx), |s, bar| s.child(bar))
     }
 }
 
@@ -930,6 +1295,161 @@ mod tests {
         cx.simulate_mouse_up(to, MouseButton::Left, option);
         cx.simulate_keystrokes("cmd-c");
         assert_eq!(cx.read_from_clipboard().and_then(|i| i.text()).as_deref(), Some("가나"));
+        assert_eq!(typed(&written), "");
+    }
+
+    /// The search field's text, "3/12", and whether it has the keyboard.
+    fn search_state(view: &Entity<TerminalView>, cx: &mut VisualTestContext) -> (String, String) {
+        cx.run_until_parked();
+        view.read_with(cx, |v, cx| {
+            let search = v.search.as_ref().expect("search is open");
+            (search.field.read(cx).text(), search.status())
+        })
+    }
+
+    fn compose(view: &Entity<TerminalView>, text: &str, commit: bool, cx: &mut VisualTestContext) {
+        let field = view.read_with(cx, |v, _| v.search.as_ref().unwrap().field.clone());
+        field.update_in(cx, |f, w, cx| {
+            if commit { f.replace_text_in_range(None, text, w, cx) } else { f.replace_and_mark_text_in_range(None, text, None, w, cx) }
+        });
+        cx.run_until_parked();
+    }
+
+    fn copied(cx: &mut VisualTestContext) -> String {
+        cx.simulate_keystrokes("cmd-c");
+        cx.read_from_clipboard().and_then(|i| i.text()).unwrap_or_default()
+    }
+
+    #[gpui::test]
+    fn search_follows_the_syllable_being_composed(cx: &mut TestAppContext) {
+        let (view, written, cx) = open(cx, "한글 하나\r\n한글 둘\r\n");
+        cx.simulate_keystrokes("cmd-f");
+        for (step, status) in [("ㅎ", "No results"), ("하", "1/1"), ("한", "2/2")] {
+            compose(&view, step, false, cx);
+            assert_eq!(search_state(&view, cx), (step.into(), status.into()));
+        }
+        compose(&view, "한", true, cx);
+        compose(&view, "글 둘", true, cx);
+        assert_eq!(search_state(&view, cx), ("한글 둘".into(), "1/1".into()));
+        cx.simulate_keystrokes("backspace");
+        assert_eq!(search_state(&view, cx).0, "한글 ");
+        assert_eq!(typed(&written), "", "nothing reaches the program");
+    }
+
+    #[gpui::test]
+    fn search_steps_through_matches_and_wraps(cx: &mut TestAppContext) {
+        let (view, written, cx) = open(cx, "오류 1\r\n오류 2\r\n오류 3\r\n");
+        cx.simulate_keystrokes("cmd-f");
+        compose(&view, "오류", true, cx);
+        for (keys, status) in [
+            ("", "3/3"), // the newest first
+            ("enter", "2/3"),
+            ("up", "1/3"),
+            ("enter", "3/3"),
+            ("shift-enter", "1/3"),
+            ("cmd-g", "2/3"),
+            ("cmd-shift-g", "1/3"),
+        ] {
+            cx.simulate_keystrokes(keys);
+            assert_eq!(search_state(&view, cx).1, status, "{keys}");
+        }
+        assert_eq!(copied(cx), "오류");
+        cx.simulate_keystrokes("escape enter");
+        assert!(view.read_with(cx, |v, _| v.search.is_none()));
+        assert_eq!(typed(&written), "\r", "the keyboard is back in the terminal");
+        // Reopening offers the last query, and typing replaces it
+        cx.simulate_keystrokes("cmd-f");
+        assert_eq!(search_state(&view, cx).0, "오류");
+        compose(&view, "3", true, cx);
+        assert_eq!(search_state(&view, cx), ("3".into(), "1/1".into()));
+    }
+
+    #[gpui::test]
+    fn search_scrolls_to_history_and_stays_with_the_match(cx: &mut TestAppContext) {
+        let output: String = (0..200).map(|i| format!("줄 {i}.\r\n")).collect();
+        let (view, _, cx) = open(cx, &output);
+        cx.simulate_keystrokes("cmd-f");
+        compose(&view, "줄 50.", true, cx);
+        let visible = |cx: &mut VisualTestContext| view.read_with(cx, |v, _| Frame::new(&*v.session.term.lock()).selection.clone());
+        let rows = visible(cx);
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].0 >= COVERED_ROWS);
+        view.update(cx, |v, _| v.session.feed("줄 새로\r\n".as_bytes()));
+        cx.run_until_parked();
+        assert_eq!(visible(cx).len(), 1);
+        assert_eq!(copied(cx), "줄 50.");
+    }
+
+    const FOOTER: &str = "Showing detailed transcript · ctrl+o to toggle";
+
+    fn feed(view: &Entity<TerminalView>, output: &str, cx: &mut VisualTestContext) {
+        view.update(cx, |v, _| v.session.feed(output.as_bytes()));
+        cx.executor().advance_clock(Duration::from_millis(400));
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn search_in_claude_code_covers_the_conversation(cx: &mut TestAppContext) {
+        let (view, written, cx) = open(cx, "$ claude\r\n\x1b[?1049h\x1b[2J\x1b[HPrompt");
+        view.update(cx, |v, _| v.pretend_claude = true);
+        for _ in 0..2 {
+            cx.simulate_keystrokes("cmd-f");
+            compose(&view, "학습", true, cx);
+            assert_eq!(typed(&written), "\x0f", "nothing more until the transcript shows");
+            feed(&view, &format!("\x1b[2J\x1b[H{FOOTER}"), cx);
+            assert_eq!(typed(&written), "[");
+            let conversation = "기계 학습 자료\r\n".to_string() + &"줄\r\n".repeat(60);
+            feed(&view, &format!("\x1b[?1049l{conversation}{FOOTER}"), cx);
+            // Once, although the second round exports the same text again
+            assert_eq!(search_state(&view, cx), ("학습".into(), "1/1".into()));
+            cx.simulate_keystrokes("escape");
+            assert_eq!(typed(&written), "\x1b");
+            feed(&view, "\r\n\x1b[?1049h\x1b[2J\x1b[HPrompt", cx);
+            assert_eq!(view.read_with(cx, |v, _| v.transcript), Transcript::Closed);
+        }
+    }
+
+    #[gpui::test]
+    fn no_stray_keys_when_the_transcript_does_not_open(cx: &mut TestAppContext) {
+        let (view, written, cx) = open(cx, "\x1b[?1049hAllow this command?");
+        view.update(cx, |v, _| v.pretend_claude = true);
+        cx.simulate_keystrokes("cmd-f");
+        compose(&view, "allow", true, cx);
+        cx.executor().advance_clock(Duration::from_secs(10));
+        cx.run_until_parked();
+        assert_eq!(search_state(&view, cx).1, "1/1");
+        cx.simulate_keystrokes("escape");
+        assert_eq!(typed(&written), "\x0f");
+        // Other full-screen programs get no keys at all
+        view.update(cx, |v, _| v.pretend_claude = false);
+        cx.simulate_keystrokes("cmd-f escape");
+        assert_eq!(typed(&written), "");
+    }
+
+    #[gpui::test]
+    fn closing_early_still_leaves_the_transcript(cx: &mut TestAppContext) {
+        let (view, written, cx) = open(cx, "\x1b[?1049hPrompt");
+        view.update(cx, |v, _| v.pretend_claude = true);
+        cx.simulate_keystrokes("cmd-f escape");
+        feed(&view, &format!("\x1b[2J\x1b[H{FOOTER}"), cx);
+        feed(&view, &format!("\x1b[?1049l{FOOTER}"), cx);
+        assert_eq!(typed(&written), "\x0f[\x1b");
+    }
+
+    #[gpui::test]
+    fn clicks_move_the_keyboard_between_search_and_terminal(cx: &mut TestAppContext) {
+        let (view, written, cx) = open(cx, "가나다");
+        cx.simulate_keystrokes("cmd-f");
+        let click = |to: Point<Pixels>, cx: &mut VisualTestContext| {
+            cx.simulate_click(to, Modifiers::default());
+            cx.run_until_parked();
+        };
+        let (terminal, field) = (at(&view, cx, 2., 10.), cx.debug_bounds("search").unwrap().center());
+        click(terminal, cx);
+        cx.simulate_keystrokes("backspace");
+        assert_eq!(typed(&written), "\x7f");
+        click(field, cx);
+        cx.simulate_keystrokes("backspace left tab ctrl-c");
         assert_eq!(typed(&written), "");
     }
 }

@@ -718,7 +718,9 @@ mod tests {
     #[gpui::test]
     fn asks_before_stopping_a_program(cx: &mut TestAppContext) {
         let (tabs, _, cx) = open(cx);
-        let busy = Session::spawn(Some("sleep 985".into()), None, GridSize { cols: 80, rows: 24 }).unwrap();
+        let (busy, _) = Session::spawn(Some("sleep 985".into()), None, GridSize { cols: 80, rows: 24 }).unwrap();
+        // The test scheduler does not allow events from the real PTY's thread
+        let busy = (busy, futures::channel::mpsc::unbounded().1);
         tabs.update_in(cx, |t, window, cx| t.add(busy, None, window, cx));
         cx.simulate_keystrokes("cmd-w");
         assert!(cx.has_pending_prompt());

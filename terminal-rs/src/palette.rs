@@ -7,6 +7,8 @@ pub const FOREGROUND: Rgb = Rgb { r: 0xe2, g: 0xe8, b: 0xf0 };
 pub const BACKGROUND: Rgb = Rgb { r: 0x0f, g: 0x17, b: 0x2a };
 pub const CURSOR: Rgb = Rgb { r: 0x81, g: 0x8c, b: 0xf8 };
 pub const SELECTION: u32 = 0x6366f166;
+pub const MATCH: u32 = 0xfacc1540;
+pub const CURRENT_MATCH: u32 = 0xf97316b0;
 
 const ANSI: [u32; 16] = [
     0x1e293b, 0xf87171, 0x4ade80, 0xfacc15, 0x60a5fa, 0xc084fc, 0x22d3ee, 0xe2e8f0, //

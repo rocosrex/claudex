@@ -3,7 +3,10 @@
 set -e
 cd "$(dirname "$0")"
 cargo build --release
-APP="target/Claudex Terminal.app"
+DEST="target/Claudex Terminal.app"
+# Built aside and swapped in, so that a running copy is not overwritten
+APP="target/bundle/Claudex Terminal.app"
+rm -rf target/bundle
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp target/release/claudex-terminal "$APP/Contents/MacOS/"
 cp ../assets/icon.icns "$APP/Contents/Resources/"
@@ -22,4 +25,7 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 </dict></plist>
 PLIST
 codesign --force --sign - "$APP"
-echo "Built: $PWD/$APP"
+if [ -e "$DEST" ]; then mv "$DEST" target/bundle/previous.app; fi
+mv "$APP" "$DEST"
+rm -rf target/bundle
+echo "Built: $PWD/$DEST"

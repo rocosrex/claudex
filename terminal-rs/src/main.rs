@@ -20,6 +20,10 @@ struct Args {
     extra_tabs: usize,
     #[cfg(feature = "snapshot")]
     splits: usize,
+    #[cfg(feature = "snapshot")]
+    find: Option<String>,
+    #[cfg(feature = "snapshot")]
+    close_find: bool,
 }
 
 fn parse_args() -> anyhow::Result<Args> {
@@ -44,6 +48,10 @@ fn parse_args() -> anyhow::Result<Args> {
             // Alternately to the right and down
             #[cfg(feature = "snapshot")]
             "--splits" => args.splits = value()?.parse()?,
+            #[cfg(feature = "snapshot")]
+            "--find" => args.find = Some(value()?),
+            #[cfg(feature = "snapshot")]
+            "--close-find" => args.close_find = true,
             other => anyhow::bail!("unknown option {other}\nusage: claudex-terminal [-e COMMAND] [--cwd DIR]"),
         }
     }
@@ -75,6 +83,10 @@ fn main() -> anyhow::Result<()> {
                 MenuItem::action("Select All", SelectAll),
                 MenuItem::separator(),
                 MenuItem::action("Clear", ClearScrollback),
+                MenuItem::separator(),
+                MenuItem::action("Find…", Find),
+                MenuItem::action("Find Next", FindNewer),
+                MenuItem::action("Find Previous", FindOlder),
             ]),
             Menu::new("View").items([
                 MenuItem::action("Bigger", FontLarger),
@@ -117,7 +129,7 @@ fn main() -> anyhow::Result<()> {
 async fn snapshot(window: WindowHandle<Tabs>, path: PathBuf, args: Args, cx: &mut AsyncApp) -> anyhow::Result<()> {
     use claudex_terminal::tree::Axis;
     use std::time::Duration;
-    let Args { typed, preedit, delay_ms, extra_tabs, splits, .. } = args;
+    let Args { typed, preedit, delay_ms, extra_tabs, splits, find, close_find, .. } = args;
     let executor = cx.background_executor().clone();
     let wait = |ms| executor.timer(Duration::from_millis(ms));
     wait(300).await;
@@ -141,6 +153,14 @@ async fn snapshot(window: WindowHandle<Tabs>, path: PathBuf, args: Args, cx: &mu
     if let Some(text) = preedit {
         window.update(cx, |_, window, cx| terminal.update(cx, |view, cx| view.replace_and_mark_text_in_range(None, &text, None, window, cx)))?;
         wait(300).await;
+    }
+    if let Some(text) = find {
+        window.update(cx, |_, window, cx| terminal.update(cx, |view, cx| view.find(&text, window, cx)))?;
+        wait(3000).await;
+        if close_find {
+            window.update(cx, |_, window, cx| terminal.update(cx, |view, cx| view.close_search(window, cx)))?;
+            wait(1500).await;
+        }
     }
     let result = window.update(cx, |_, window, _| window.render_to_image())?.and_then(|image| Ok(image.save(&path)?));
     if let Err(error) = &result {

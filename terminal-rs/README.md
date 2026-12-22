@@ -33,6 +33,16 @@ running there (`tabs.rs`, `process.rs`); a dot means that a background tab rang
 the bell. Drag the line between panes to resize them (`tree.rs`). Closing a
 pane, a tab or the window asks first if a program is still running.
 
+## Search
+
+⌘F searches the output and its history. Return, ↑ or ⌘⇧G goes to the older
+match; ⇧Return, ↓ or ⌘G to the newer one; Esc closes. Case is ignored, and
+decomposed file names are found too (`search.rs`, `field.rs`).
+Full-screen programs such as vim keep their history to themselves, so there
+only the visible screen can be searched. In Claude Code, ⌘F opens its
+transcript and has it written to the terminal, so the whole conversation is
+searched; Esc returns to the prompt (`transcript.rs`).
+
 ## Hangul
 
 - Every syllable owns exactly two columns and is shaped on its own, so nothing
@@ -49,6 +59,6 @@ Gothic Neo; D2Coding also works well).
 
 ## Not done yet
 
-Reordering tabs by dragging, settings, clickable links, search, cursor blinking, SSH.
+Reordering tabs by dragging, settings, clickable links, cursor blinking, SSH.
 While composing in the middle of a line, the character under the caret is
 covered until the syllable is committed.
