@@ -224,7 +224,7 @@ impl Tabs {
     }
 
     fn bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let line = rgb(0x1e293b);
+        let line = rgb(0x475569);
         let button = |id: ElementId, text: &'static str| {
             div()
                 .id(id)
@@ -235,7 +235,7 @@ impl Tabs {
                 .justify_center()
                 .rounded(px(4.))
                 .text_size(px(14.))
-                .hover(|s| s.bg(rgb(0x334155)))
+                .hover(|s| s.bg(rgb(0x64748b)))
                 // Do not also select the tab underneath
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(text)
@@ -261,7 +261,10 @@ impl Tabs {
                 .items_center()
                 .border_r_1()
                 .border_color(line)
-                .map(|s| if active { s.bg(palette::hsla(palette::BACKGROUND)).text_color(palette::hsla(palette::FOREGROUND)) } else { s.hover(|s| s.bg(rgb(0x131c31))) })
+                .map(|s| if active { s.bg(rgb(0x475569)).text_color(rgb(0xffffff)).font_weight(FontWeight::SEMIBOLD) } else { s.hover(|s| s.bg(rgb(0x334155))) })
+                .when(active, |s| {
+                    s.relative().child(div().absolute().top_0().left_0().w_full().h(px(2.)).bg(palette::hsla(palette::CURSOR)))
+                })
                 .on_mouse_down(MouseButton::Left, cx.listener(move |tabs, _, window, cx| {
                     if let Some(index) = tabs.position(id) {
                         tabs.select(index, window, cx);
@@ -286,11 +289,11 @@ impl Tabs {
             .w_full()
             .flex()
             .items_center()
-            .bg(rgb(0x0b1120))
+            .bg(rgb(0x1e293b))
             .border_b_1()
             .border_color(line)
-            .text_size(px(12.))
-            .text_color(rgb(0x94a3b8))
+            .text_size(px(13.))
+            .text_color(rgb(0xcbd5e1))
             .children(tabs)
             .child(
                 div().flex_none().px(px(6.)).child(
