@@ -19,6 +19,7 @@ futures = "0.3"
 gpui = "0.3"
 gpui_platform = { version = "0.3", features = ["font-kit", "runtime_shaders"] }
 image = { version = "0.25", default-features = false, features = ["png"], optional = true }
+libc = "0.2"
 unicode-normalization = "0.1"
 unicode-width = "0.2"
 

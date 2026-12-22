@@ -4,5 +4,7 @@ pub mod hangul;
 pub mod keys;
 pub mod mouse;
 pub mod palette;
+pub mod process;
 pub mod session;
+pub mod tabs;
 pub mod view;

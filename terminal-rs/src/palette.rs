@@ -17,6 +17,10 @@ fn rgb(hex: u32) -> Rgb {
     Rgb { r: (hex >> 16) as u8, g: (hex >> 8) as u8, b: hex as u8 }
 }
 
+pub fn hsla(c: Rgb) -> gpui::Hsla {
+    gpui::rgb((c.r as u32) << 16 | (c.g as u32) << 8 | c.b as u32).into()
+}
+
 /// Default for an index in alacritty's color table (0-255, then named colors).
 pub fn default_color(index: usize) -> Rgb {
     const LEVELS: [u8; 6] = [0, 95, 135, 175, 215, 255];

@@ -776,6 +776,7 @@ dependencies = [
  "gpui",
  "gpui_platform",
  "image",
+ "libc",
  "unicode-normalization",
  "unicode-width",
 ]

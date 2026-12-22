@@ -1,4 +1,5 @@
 use claudex_terminal::session::{GridSize, Session};
+use claudex_terminal::tabs::{self, *};
 use claudex_terminal::view::{self, *};
 use gpui::*;
 use std::path::PathBuf;
@@ -15,6 +16,8 @@ struct Args {
     typed: Option<String>,
     #[cfg(feature = "snapshot")]
     delay_ms: u64,
+    #[cfg(feature = "snapshot")]
+    extra_tabs: usize,
 }
 
 fn parse_args() -> anyhow::Result<Args> {
@@ -34,6 +37,8 @@ fn parse_args() -> anyhow::Result<Args> {
             "--type" => args.typed = Some(value()?),
             #[cfg(feature = "snapshot")]
             "--delay" => args.delay_ms = value()?.parse()?,
+            #[cfg(feature = "snapshot")]
+            "--tabs" => args.extra_tabs = value()?.parse::<usize>()?.saturating_sub(1),
             other => anyhow::bail!("unknown option {other}\nusage: claudex-terminal [-e COMMAND] [--cwd DIR]"),
         }
     }
@@ -42,14 +47,20 @@ fn parse_args() -> anyhow::Result<Args> {
 
 fn main() -> anyhow::Result<()> {
     let args = parse_args()?;
-    let (session, events) = Session::spawn(args.command.clone(), args.cwd.clone(), GridSize { cols: 100, rows: 30 })?;
+    let first = Session::spawn(args.command.clone(), args.cwd.clone(), GridSize { cols: 100, rows: 30 })?;
 
     gpui_platform::application().run(move |cx: &mut App| {
         view::bind_keys(cx);
+        tabs::bind_keys(cx);
         cx.on_action(|_: &Quit, cx| cx.quit());
         cx.on_window_closed(|cx, _| cx.quit()).detach();
         cx.set_menus([
             Menu::new("Claudex Terminal").items([MenuItem::action("Quit Claudex Terminal", Quit)]),
+            Menu::new("Shell").items([
+                MenuItem::action("New Tab", NewTab),
+                MenuItem::separator(),
+                MenuItem::action("Close Tab", CloseTab),
+            ]),
             Menu::new("Edit").items([
                 MenuItem::action("Copy", Copy),
                 MenuItem::action("Paste", Paste),
@@ -62,6 +73,10 @@ fn main() -> anyhow::Result<()> {
                 MenuItem::action("Smaller", FontSmaller),
                 MenuItem::action("Default Size", FontReset),
             ]),
+            Menu::new("Window").items([
+                MenuItem::action("Show Next Tab", NextTab),
+                MenuItem::action("Show Previous Tab", PreviousTab),
+            ]),
         ]);
 
         let options = WindowOptions {
@@ -69,12 +84,12 @@ fn main() -> anyhow::Result<()> {
             titlebar: Some(TitlebarOptions { title: Some("Claudex Terminal".into()), ..Default::default() }),
             ..Default::default()
         };
-        let opening = cx.open_window(options, move |window, cx| cx.new(|cx| TerminalView::new(session, events, window, cx)));
+        let opening = cx.open_window(options, move |window, cx| cx.new(|cx| Tabs::new(first, |cwd, grid| Session::spawn(None, cwd, grid), window, cx)));
         cx.spawn(async move |cx| {
             let window = opening.await?;
             #[cfg(feature = "snapshot")]
             if let Some(path) = args.snapshot {
-                return snapshot(window, path, args.typed, args.preedit, args.delay_ms, cx).await;
+                return snapshot(window, path, args.typed, args.preedit, args.delay_ms, args.extra_tabs, cx).await;
             }
             let _ = window;
             cx.update(|cx| cx.activate(true));
@@ -86,20 +101,25 @@ fn main() -> anyhow::Result<()> {
 }
 
 #[cfg(feature = "snapshot")]
-async fn snapshot(window: WindowHandle<TerminalView>, path: PathBuf, typed: Option<String>, preedit: Option<String>, delay_ms: u64, cx: &mut AsyncApp) -> anyhow::Result<()> {
+async fn snapshot(window: WindowHandle<Tabs>, path: PathBuf, typed: Option<String>, preedit: Option<String>, delay_ms: u64, extra_tabs: usize, cx: &mut AsyncApp) -> anyhow::Result<()> {
     use std::time::Duration;
     let executor = cx.background_executor().clone();
     let wait = |ms| executor.timer(Duration::from_millis(ms));
+    wait(300).await;
+    for _ in 0..extra_tabs {
+        window.update(cx, |tabs, window, cx| tabs.new_tab(window, cx))?;
+    }
     wait(delay_ms.max(300)).await;
+    let terminal = window.update(cx, |tabs, _, _| tabs.active().clone())?;
     for c in typed.iter().flat_map(|t| t.chars()) {
-        window.update(cx, |view, window, cx| view.replace_text_in_range(None, &c.to_string(), window, cx))?;
+        window.update(cx, |_, window, cx| terminal.update(cx, |view, cx| view.replace_text_in_range(None, &c.to_string(), window, cx)))?;
         wait(15).await;
     }
     if typed.is_some() {
         wait(1200).await;
     }
     if let Some(text) = preedit {
-        window.update(cx, |view, window, cx| view.replace_and_mark_text_in_range(None, &text, None, window, cx))?;
+        window.update(cx, |_, window, cx| terminal.update(cx, |view, cx| view.replace_and_mark_text_in_range(None, &text, None, window, cx)))?;
         wait(300).await;
     }
     let result = window.update(cx, |_, window, _| window.render_to_image())?.and_then(|image| Ok(image.save(&path)?));

@@ -8,7 +8,10 @@ use alacritty_terminal::term::{Config, Osc52, Term};
 use alacritty_terminal::tty::{self, Shell};
 use alacritty_terminal::vte::ansi::Processor;
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
+use crate::process;
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::fs::File;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -40,9 +43,21 @@ impl Dimensions for GridSize {
 }
 
 enum Peer {
-    Pty(EventLoopSender),
+    Pty(Pty),
     /// No process: tests feed output in and read back what was typed.
     Capture(Arc<Mutex<Vec<u8>>>),
+}
+
+struct Pty {
+    tx: EventLoopSender,
+    file: File,
+    /// The process we started: `login`, whose child is the shell
+    child: i32,
+    /// Started for one command, so there is no idle prompt
+    command: bool,
+    /// Last known folder, for when the process in front cannot be read: while
+    /// `login` starts the shell, or under `sudo`
+    directory: RefCell<Option<PathBuf>>,
 }
 
 pub struct Session {
@@ -68,18 +83,21 @@ impl Session {
     pub fn spawn(command: Option<String>, cwd: Option<PathBuf>, size: GridSize) -> anyhow::Result<(Self, UnboundedReceiver<Event>)> {
         let (tx, rx) = unbounded();
         let proxy = Proxy(tx);
+        let is_command = command.is_some();
+        let directory = cwd.or_else(|| std::env::var_os("HOME").map(PathBuf::from));
         let options = tty::Options {
             shell: command.map(|c| Shell::new("/bin/zsh".into(), vec!["-lic".into(), c])),
-            working_directory: cwd.or_else(|| std::env::var_os("HOME").map(PathBuf::from)),
+            working_directory: directory.clone(),
             drain_on_exit: true,
             env: environment(),
         };
         let pty = tty::new(&options, window_size(size, (8., 16.)), 0)?;
+        let (file, child) = (pty.file().try_clone()?, pty.child().id() as i32);
         let term = Arc::new(FairMutex::new(Term::new(config(), &size, proxy.clone())));
         let event_loop = EventLoop::new(term.clone(), proxy, pty, true, false)?;
-        let sender = event_loop.channel();
+        let tx = event_loop.channel();
         event_loop.spawn();
-        Ok((Self { term, peer: Peer::Pty(sender) }, rx))
+        Ok((Self { term, peer: Peer::Pty(Pty { tx, file, child, command: is_command, directory: RefCell::new(directory) }) }, rx))
     }
 
     pub fn capture(size: GridSize) -> (Self, UnboundedReceiver<Event>, Arc<Mutex<Vec<u8>>>) {
@@ -97,8 +115,8 @@ impl Session {
 
     pub fn write(&self, bytes: Vec<u8>) {
         match &self.peer {
-            Peer::Pty(tx) => {
-                let _ = tx.send(Msg::Input(bytes.into()));
+            Peer::Pty(pty) => {
+                let _ = pty.tx.send(Msg::Input(bytes.into()));
             }
             Peer::Capture(out) => out.lock().unwrap().extend(bytes),
         }
@@ -106,16 +124,48 @@ impl Session {
 
     pub fn resize(&self, size: GridSize, cell: (f32, f32)) {
         self.term.lock().resize(size);
-        if let Peer::Pty(tx) = &self.peer {
-            let _ = tx.send(Msg::Resize(window_size(size, cell)));
+        if let Peer::Pty(pty) = &self.peer {
+            let _ = pty.tx.send(Msg::Resize(window_size(size, cell)));
         }
+    }
+
+    pub fn has_process(&self) -> bool {
+        matches!(self.peer, Peer::Pty(_))
+    }
+
+    /// The process the keyboard goes to.
+    pub fn foreground(&self) -> Option<i32> {
+        match &self.peer {
+            Peer::Pty(pty) => process::foreground(&pty.file),
+            Peer::Capture(_) => None,
+        }
+    }
+
+    pub fn working_directory(&self) -> Option<PathBuf> {
+        let Peer::Pty(pty) = &self.peer else { return None };
+        if let Some(directory) = self.foreground().and_then(process::working_directory) {
+            pty.directory.replace(Some(directory));
+        }
+        pty.directory.borrow().clone()
+    }
+
+    /// Name of the program in front, or None at an idle shell prompt.
+    pub fn running(&self) -> Option<String> {
+        let Peer::Pty(pty) = &self.peer else { return None };
+        let front = self.foreground()?;
+        let (parent, name) = match process::parent_and_name(front) {
+            Some((parent, name)) => (Some(parent), name),
+            None => (None, "program".into()),
+        };
+        let shell = front == pty.child || parent == Some(pty.child);
+        (pty.command || !shell).then_some(name)
     }
 }
 
 impl Drop for Session {
     fn drop(&mut self) {
-        if let Peer::Pty(tx) = &self.peer {
-            let _ = tx.send(Msg::Shutdown);
+        if let Peer::Pty(pty) = &self.peer {
+            let _ = pty.tx.send(Msg::Shutdown);
         }
     }
 }

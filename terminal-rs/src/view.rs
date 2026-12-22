@@ -2,13 +2,14 @@
 
 use crate::frame::Frame;
 use crate::session::{GridSize, Session};
+use crate::palette::hsla as color;
 use crate::{hangul, keys, mouse, palette};
 use alacritty_terminal::event::{Event, WindowSize};
 use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Column, Point as GridPoint, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::{TermMode, viewport_to_point};
-use alacritty_terminal::vte::ansi::{CursorShape, Rgb};
+use alacritty_terminal::vte::ansi::CursorShape;
 use futures::StreamExt;
 use futures::channel::mpsc::UnboundedReceiver;
 use gpui::*;
@@ -30,7 +31,6 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd--", FontSmaller, None),
         KeyBinding::new("cmd-0", FontReset, None),
         KeyBinding::new("cmd-q", Quit, None),
-        KeyBinding::new("cmd-w", Quit, None),
     ]);
 }
 
@@ -80,6 +80,12 @@ impl Metrics {
     }
 }
 
+pub enum TerminalEvent {
+    TitleChanged,
+    Bell,
+    Exited,
+}
+
 /// Text the input method is still composing. It is drawn at the caret but not
 /// sent to the program until macOS commits it.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -101,7 +107,11 @@ pub struct TerminalView {
     reported_cell: Option<(usize, usize)>,
     pressed: Option<u8>,
     scroll_rest: f32,
+    /// Title set by a program, and the process that was in front at the time
+    title: Option<(Option<i32>, String)>,
 }
+
+impl EventEmitter<TerminalEvent> for TerminalView {}
 
 impl Focusable for TerminalView {
     fn focus_handle(&self, _: &App) -> FocusHandle {
@@ -110,14 +120,14 @@ impl Focusable for TerminalView {
 }
 
 impl TerminalView {
-    pub fn new(session: Session, mut events: UnboundedReceiver<Event>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(session: Session, mut events: UnboundedReceiver<Event>, font_size: Option<f32>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let grid = {
             let term = session.term.lock();
             GridSize { cols: term.columns(), rows: term.screen_lines() }
         };
-        cx.spawn_in(window, async move |this, cx| {
+        cx.spawn(async move |this, cx| {
             while let Some(event) = events.next().await {
-                if this.update_in(cx, |view, window, cx| view.on_event(event, window, cx)).is_err() {
+                if this.update(cx, |view, cx| view.on_event(event, cx)).is_err() {
                     break;
                 }
             }
@@ -129,7 +139,7 @@ impl TerminalView {
             session,
             focus,
             fonts: Fonts::new(),
-            font_size: DEFAULT_FONT_SIZE,
+            font_size: font_size.unwrap_or(DEFAULT_FONT_SIZE),
             metrics: None,
             grid,
             bounds: Bounds::default(),
@@ -138,6 +148,7 @@ impl TerminalView {
             reported_cell: None,
             pressed: None,
             scroll_rest: 0.,
+            title: None,
         }
     }
 
@@ -145,16 +156,60 @@ impl TerminalView {
         &self.session
     }
 
+    pub fn grid(&self) -> GridSize {
+        self.grid
+    }
+
+    pub fn font_size(&self) -> f32 {
+        self.font_size
+    }
+
+    /// "folder", or "folder — what is running there".
+    pub fn label(&self) -> String {
+        let session = &self.session;
+        let folder = session.working_directory().map(|dir| {
+            if std::env::home_dir().is_some_and(|home| home == dir) {
+                return "~".to_string();
+            }
+            let name = dir.file_name().map(|n| n.to_string_lossy().into_owned());
+            hangul::compose(&name.unwrap_or_else(|| "/".into())).into_owned()
+        });
+        // A title outlives the program that set it, so check that it is still there
+        let front = session.foreground();
+        let title = self.title.as_ref().filter(|(pid, _)| *pid == front).map(|(_, title)| title.clone());
+        let program = if session.has_process() { session.running().map(|name| title.unwrap_or(name)) } else { title };
+        match (folder, program) {
+            (Some(folder), Some(program)) => format!("{folder} — {program}"),
+            (Some(text), None) | (None, Some(text)) => text,
+            (None, None) => "Claudex Terminal".into(),
+        }
+    }
+
+    /// Another tab is taking over the keyboard and mouse.
+    pub fn leave(&mut self, cx: &mut Context<Self>) {
+        self.commit_preedit(cx);
+        self.selecting = false;
+        self.pressed = None;
+    }
+
     fn mode(&self) -> TermMode {
         *self.session.term.lock().mode()
     }
 
-    fn on_event(&mut self, event: Event, window: &mut Window, cx: &mut Context<Self>) {
+    fn on_event(&mut self, event: Event, cx: &mut Context<Self>) {
         match event {
             Event::Wakeup => cx.notify(),
             Event::PtyWrite(text) => self.session.write(text.into_bytes()),
-            Event::Title(title) => window.set_window_title(&hangul::compose(&title)),
-            Event::ResetTitle => window.set_window_title("Claudex Terminal"),
+            Event::Title(title) => {
+                let title = hangul::compose(title.trim()).into_owned();
+                self.title = (!title.is_empty()).then(|| (self.session.foreground(), title));
+                cx.emit(TerminalEvent::TitleChanged);
+            }
+            Event::ResetTitle => {
+                self.title = None;
+                cx.emit(TerminalEvent::TitleChanged);
+            }
+            Event::Bell => cx.emit(TerminalEvent::Bell),
             Event::ClipboardStore(_, text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
             Event::ColorRequest(index, format) => {
                 let color = self.session.term.lock().colors()[index];
@@ -171,7 +226,7 @@ impl TerminalView {
                 });
                 self.session.write(reply.into_bytes());
             }
-            Event::Exit => cx.quit(),
+            Event::Exit => cx.emit(TerminalEvent::Exited),
             _ => {}
         }
     }
@@ -390,10 +445,6 @@ impl TerminalView {
     fn preedit_col(&self, caret_col: usize, text: &str) -> usize {
         caret_col.min(self.grid.cols.saturating_sub(hangul::columns(text)))
     }
-}
-
-fn color(c: Rgb) -> Hsla {
-    Hsla::from(rgb((c.r as u32) << 16 | (c.g as u32) << 8 | c.b as u32))
 }
 
 struct Painter<'a> {
@@ -751,7 +802,7 @@ mod tests {
     fn open<'a>(cx: &'a mut TestAppContext, output: &str) -> (Entity<TerminalView>, Written, &'a mut VisualTestContext) {
         let (session, events, written) = Session::capture(GridSize { cols: 80, rows: 24 });
         cx.update(bind_keys);
-        let (view, cx) = cx.add_window_view(|window, cx| TerminalView::new(session, events, window, cx));
+        let (view, cx) = cx.add_window_view(|window, cx| TerminalView::new(session, events, None, window, cx));
         cx.run_until_parked();
         view.update(cx, |v, cx| {
             v.session.feed(output.as_bytes());
