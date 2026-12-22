@@ -33,6 +33,13 @@ running there (`tabs.rs`, `process.rs`); a dot means that a background tab rang
 the bell. Drag the line between panes to resize them (`tree.rs`). Closing a
 pane, a tab or the window asks first if a program is still running.
 
+## Settings
+
+⌘, opens theme, fonts, text size and the number of lines kept (`settings.rs`,
+`settings_panel.rs`). Changes apply at once and are kept in `settings.json`
+next to the state below; `--settings FILE` uses another file. The fonts default
+to Menlo and Apple SD Gothic Neo; D2Coding also works well.
+
 ## Restoring
 
 Tabs, panes, folders, font sizes and the window's place come back when the app
@@ -61,11 +68,9 @@ searched; Esc returns to the prompt (`transcript.rs`).
 - Ctrl shortcuts work with the Korean input source active (`keys.rs`).
 - A UTF-8 locale is set when the app is opened from Finder (`session.rs`).
 
-Fonts: `CLAUDEX_FONT` (default Menlo), `CLAUDEX_HANGUL_FONT` (default Apple SD
-Gothic Neo; D2Coding also works well).
 
 ## Not done yet
 
-Reordering tabs by dragging, settings, clickable links, cursor blinking, SSH.
+Reordering tabs by dragging, clickable links, cursor blinking, SSH.
 While composing in the middle of a line, the character under the caret is
 covered until the syllable is committed.

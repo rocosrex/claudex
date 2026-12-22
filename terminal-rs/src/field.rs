@@ -107,7 +107,7 @@ impl Field {
 impl Render for Field {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let focused = self.focus.is_focused(window);
-        let accent = palette::hsla(palette::CURSOR);
+        let accent = rgb(palette::theme().accent);
         let (field, focus) = (cx.entity(), self.focus.clone());
         let caret = canvas(
             |bounds, _, _| bounds,
@@ -138,8 +138,8 @@ impl Render for Field {
                     .items_center()
                     .whitespace_nowrap()
                     // Spaces at the end would otherwise have no width
-                    .child(div().when(self.selected, |s| s.bg(rgba(palette::SELECTION))).child(self.text.replace(' ', "\u{a0}")))
-                    .child(div().border_b_2().border_color(if self.preedit.is_empty() { transparent_black() } else { accent }).child(self.preedit.clone()))
+                    .child(div().when(self.selected, |s| s.bg(rgba(palette::theme().selection))).child(self.text.replace(' ', "\u{a0}")))
+                    .child(div().border_b_2().border_color(if self.preedit.is_empty() { transparent_black() } else { accent.into() }).child(self.preedit.clone()))
                     .child(caret.flex_none().w(px(1.5)).h(px(16.))),
             )
     }

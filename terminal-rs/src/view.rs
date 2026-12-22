@@ -3,6 +3,7 @@
 use crate::frame::Frame;
 use crate::field::{Field, FieldEvent};
 use crate::search::{self, Match};
+use crate::settings::{self, FONT_SIZES, HISTORY, Settings};
 use crate::transcript::{self, State as Transcript};
 use crate::session::{GridSize, Session};
 use crate::palette::hsla as color;
@@ -23,7 +24,6 @@ use std::time::Duration;
 actions!(terminal, [Copy, Paste, SelectAll, ClearScrollback, FontLarger, FontSmaller, FontReset, Find, FindNewer, FindOlder, Quit]);
 
 const PADDING: f32 = 8.;
-const DEFAULT_FONT_SIZE: f32 = 13.;
 /// Rows at the top that the search bar may hide
 const COVERED_ROWS: usize = 4;
 
@@ -51,12 +51,10 @@ struct Fonts {
 }
 
 impl Fonts {
-    fn new() -> Self {
-        let name = |key: &str, default: &str| std::env::var(key).unwrap_or_else(|_| default.into());
-        let hangul_name = name("CLAUDEX_HANGUL_FONT", "Apple SD Gothic Neo");
-        let mut latin = font(name("CLAUDEX_FONT", "Menlo"));
-        latin.fallbacks = Some(FontFallbacks::from_fonts(vec![hangul_name.clone()]));
-        Self { latin, hangul: font(hangul_name) }
+    fn new(settings: &Settings) -> Self {
+        let mut latin = font(SharedString::from(settings.font.clone()));
+        latin.fallbacks = Some(FontFallbacks::from_fonts(vec![settings.hangul_font.clone()]));
+        Self { latin, hangul: font(SharedString::from(settings.hangul_font.clone())) }
     }
 }
 
@@ -135,6 +133,7 @@ impl Search {
 pub struct TerminalView {
     session: Session,
     focus: FocusHandle,
+    settings: Settings,
     fonts: Fonts,
     font_size: f32,
     metrics: Option<Metrics>,
@@ -181,11 +180,17 @@ impl TerminalView {
         .detach();
         let focus = cx.focus_handle();
         focus.focus(window, cx);
+        let settings = Settings::get(cx);
+        if settings.history != HISTORY[0] {
+            session.set_history(settings.history);
+        }
+        settings::observe(cx, Self::settings_changed);
         Self {
             session,
             focus,
-            fonts: Fonts::new(),
-            font_size: font_size.unwrap_or(DEFAULT_FONT_SIZE),
+            fonts: Fonts::new(&settings),
+            font_size: font_size.unwrap_or(settings.font_size),
+            settings,
             metrics: None,
             grid,
             bounds: Bounds::default(),
@@ -349,8 +354,20 @@ impl TerminalView {
         self.type_bytes(vec![0x0c], cx);
     }
 
+    fn settings_changed(&mut self, cx: &mut Context<Self>) {
+        let old = std::mem::replace(&mut self.settings, Settings::get(cx));
+        self.fonts = Fonts::new(&self.settings);
+        if old.font_size != self.settings.font_size {
+            self.font_size = self.settings.font_size;
+        }
+        if old.history != self.settings.history {
+            self.session.set_history(self.settings.history);
+        }
+        cx.notify();
+    }
+
     pub fn set_font_size(&mut self, size: f32, cx: &mut Context<Self>) {
-        self.font_size = size.clamp(8., 40.);
+        self.font_size = size.clamp(*FONT_SIZES.start(), *FONT_SIZES.end());
         cx.notify();
     }
 
@@ -587,7 +604,7 @@ impl TerminalView {
                 .items_center()
                 .justify_center()
                 .rounded(px(4.))
-                .hover(|s| s.bg(rgb(0x64748b)))
+                .hover(|s| s.bg(rgb(palette::theme().line)))
                 .child(text)
         };
         let bar = div()
@@ -603,11 +620,11 @@ impl TerminalView {
             .flex()
             .items_center()
             .rounded(px(6.))
-            .bg(rgb(0x1e293b))
+            .bg(rgb(palette::theme().bar))
             .border_1()
-            .border_color(if search.typing { color(palette::CURSOR) } else { rgb(0x475569).into() })
+            .border_color(rgb(if search.typing { palette::theme().accent } else { palette::theme().line }))
             .text_size(px(13.))
-            .text_color(color(palette::FOREGROUND))
+            .text_color(rgb(palette::theme().bar_strong))
             .occlude()
             .cursor(CursorStyle::Arrow)
             .on_any_mouse_down(cx.listener(|view, _, window, cx| {
@@ -615,7 +632,7 @@ impl TerminalView {
                 cx.emit(TerminalEvent::Clicked);
             }))
             .child(div().flex_1().min_w(px(0.)).h_full().child(search.field.clone()))
-            .child(div().flex_none().text_size(px(11.)).text_color(rgb(0x94a3b8)).child(match (empty, search.screen_only) {
+            .child(div().flex_none().text_size(px(11.)).text_color(rgb(palette::theme().bar_text)).child(match (empty, search.screen_only) {
                 _ if self.transcript == Transcript::Opening => "Loading…".into(),
                 // Full-screen programs keep their history to themselves
                 (true, true) => "Visible screen only".to_string(),
@@ -962,14 +979,14 @@ fn paint(view: &Entity<TerminalView>, bounds: Bounds<Pixels>, window: &mut Windo
         window.paint_quad(fill(p.rect(f.row, f.col, f.width), color(f.color)));
     }
     for &(row, col, width) in matches.iter().flatten() {
-        window.paint_quad(fill(p.rect(row, col, width), rgba(palette::MATCH)));
+        window.paint_quad(fill(p.rect(row, col, width), rgba(palette::theme().found)));
     }
-    let selection = if matches.is_some() { palette::CURRENT_MATCH } else { palette::SELECTION };
+    let selection = if matches.is_some() { palette::theme().current_match } else { palette::theme().selection };
     for &(row, col, width) in &frame.selection {
         window.paint_quad(fill(p.rect(row, col, width), rgba(selection)));
     }
 
-    let accent = color(palette::CURSOR);
+    let accent = Hsla::from(rgb(palette::theme().accent));
     let block = frame.cursor.filter(|_| focused && preedit.is_none());
     if let Some(c) = frame.cursor.filter(|_| preedit.is_none()) {
         let rect = p.rect(c.row, c.col, c.width);
@@ -1013,7 +1030,7 @@ fn paint(view: &Entity<TerminalView>, bounds: Bounds<Pixels>, window: &mut Windo
         {
             let text: String = if run.ascii { run.text.chars().nth(c.col - run.col).into_iter().collect() } else { run.text.clone() };
             window.paint_quad(fill(p.rect(c.row, c.col, c.width), accent));
-            let text_run = TextRun { color: color(palette::BACKGROUND), ..text_run };
+            let text_run = TextRun { color: rgb(palette::theme().background).into(), ..text_run };
             p.text(c.row, c.col, c.width, &text, run.ascii, &text_run, window, cx);
         }
     }
@@ -1024,14 +1041,14 @@ fn paint(view: &Entity<TerminalView>, bounds: Bounds<Pixels>, window: &mut Windo
         let run = TextRun {
             len: 0,
             font: fonts.latin.clone(),
-            color: color(palette::FOREGROUND),
+            color: rgb(palette::theme().foreground).into(),
             background_color: None,
             underline: None,
             strikethrough: None,
         };
         for (text, width) in hangul::cells(&preedit.text) {
             let rect = p.rect(row, col, width);
-            window.paint_quad(fill(rect, rgb(0x334155)));
+            window.paint_quad(fill(rect, rgb(palette::theme().preedit)));
             p.text(row, col, width, &text, false, &run, window, cx);
             window.paint_quad(fill(
                 Bounds::new(rect.origin + point(px(0.), rect.size.height - px(2.)), size(rect.size.width, px(2.))),
@@ -1050,7 +1067,7 @@ impl Render for TerminalView {
             .relative()
             .size_full()
             .p(px(PADDING))
-            .bg(color(palette::BACKGROUND))
+            .bg(rgb(palette::theme().background))
             .key_context("Terminal")
             .track_focus(&self.focus)
             .cursor(CursorStyle::IBeam)
@@ -1064,7 +1081,7 @@ impl Render for TerminalView {
             .on_action(cx.listener(|v, _: &FindNewer, _, cx| v.step(false, cx)))
             .on_action(cx.listener(|v, _: &FontLarger, _, cx| v.set_font_size(v.font_size + 1., cx)))
             .on_action(cx.listener(|v, _: &FontSmaller, _, cx| v.set_font_size(v.font_size - 1., cx)))
-            .on_action(cx.listener(|v, _: &FontReset, _, cx| v.set_font_size(DEFAULT_FONT_SIZE, cx)))
+            .on_action(cx.listener(|v, _: &FontReset, _, cx| v.set_font_size(v.settings.font_size, cx)))
             .on_any_mouse_down(cx.listener(Self::on_mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))

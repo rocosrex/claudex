@@ -82,7 +82,7 @@ impl Frame {
                 std::mem::swap(&mut fg, &mut bg);
             }
             let default_bg =
-                content.colors[NamedColor::Background].unwrap_or(palette::BACKGROUND);
+                content.colors[NamedColor::Background].unwrap_or_else(|| palette::rgb(palette::theme().background));
             if bg != default_bg {
                 match frame.fills.last_mut() {
                     Some(f) if f.row == row && f.col + f.width == col && f.color == bg => f.width += 1,

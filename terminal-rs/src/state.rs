@@ -96,6 +96,17 @@ fn reachable(window: Bounds<Pixels>, screen: Bounds<Pixels>) -> bool {
         && window.right() > px(80.)
 }
 
+/// Replaces the file in one step, so that it is never half written.
+pub fn write_file(path: &Path, content: &[u8]) -> anyhow::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let new = path.with_extension("json.new");
+    std::fs::write(&new, content)?;
+    std::fs::rename(new, path)?;
+    Ok(())
+}
+
 impl State {
     pub fn default_path() -> Option<PathBuf> {
         Some(std::env::home_dir()?.join("Library/Application Support/Claudex Terminal/state.json"))
@@ -111,15 +122,8 @@ impl State {
         (!state.tabs.is_empty()).then_some(state)
     }
 
-    /// Replaces the file in one step, so that it is never half written.
     pub fn save(&self, path: &Path) -> anyhow::Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let new = path.with_extension("json.new");
-        std::fs::write(&new, serde_json::to_vec_pretty(self)?)?;
-        std::fs::rename(new, path)?;
-        Ok(())
+        write_file(path, &serde_json::to_vec_pretty(self)?)
     }
 }
 

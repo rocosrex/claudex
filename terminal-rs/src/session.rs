@@ -9,6 +9,7 @@ use alacritty_terminal::tty::{self, Shell};
 use alacritty_terminal::vte::ansi::Processor;
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use crate::process;
+use crate::settings::HISTORY;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs::File;
@@ -65,8 +66,8 @@ pub struct Session {
     peer: Peer,
 }
 
-fn config() -> Config {
-    Config { scrolling_history: 10_000, osc52: Osc52::OnlyCopy, ..Default::default() }
+fn config(history: usize) -> Config {
+    Config { scrolling_history: history, osc52: Osc52::OnlyCopy, ..Default::default() }
 }
 
 fn window_size(size: GridSize, cell: (f32, f32)) -> WindowSize {
@@ -93,7 +94,7 @@ impl Session {
         };
         let pty = tty::new(&options, window_size(size, (8., 16.)), 0)?;
         let (file, child) = (pty.file().try_clone()?, pty.child().id() as i32);
-        let term = Arc::new(FairMutex::new(Term::new(config(), &size, proxy.clone())));
+        let term = Arc::new(FairMutex::new(Term::new(config(HISTORY[0]), &size, proxy.clone())));
         let event_loop = EventLoop::new(term.clone(), proxy, pty, true, false)?;
         let tx = event_loop.channel();
         event_loop.spawn();
@@ -103,7 +104,7 @@ impl Session {
     pub fn capture(size: GridSize) -> (Self, UnboundedReceiver<Event>, Arc<Mutex<Vec<u8>>>) {
         let (tx, rx) = unbounded();
         let written = Arc::new(Mutex::new(Vec::new()));
-        let term = Arc::new(FairMutex::new(Term::new(config(), &size, Proxy(tx))));
+        let term = Arc::new(FairMutex::new(Term::new(config(HISTORY[0]), &size, Proxy(tx))));
         (Self { term, peer: Peer::Capture(written.clone()) }, rx, written)
     }
 
@@ -127,6 +128,11 @@ impl Session {
         if let Peer::Pty(pty) = &self.peer {
             let _ = pty.tx.send(Msg::Resize(window_size(size, cell)));
         }
+    }
+
+    /// Lines to keep above the screen.
+    pub fn set_history(&self, lines: usize) {
+        self.term.lock().set_options(config(lines));
     }
 
     pub fn has_process(&self) -> bool {

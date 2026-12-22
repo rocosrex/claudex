@@ -1,4 +1,5 @@
 use claudex_terminal::session::{GridSize, Session};
+use claudex_terminal::settings::{self, Settings};
 use claudex_terminal::state::State;
 use claudex_terminal::tabs::{self, *};
 use claudex_terminal::view::{self, *};
@@ -11,6 +12,7 @@ struct Args {
     cwd: Option<PathBuf>,
     /// Keep the state here instead of in the default place
     state: Option<PathBuf>,
+    settings: Option<PathBuf>,
     #[cfg(feature = "snapshot")]
     snapshot: Option<PathBuf>,
     #[cfg(feature = "snapshot")]
@@ -27,6 +29,8 @@ struct Args {
     find: Option<String>,
     #[cfg(feature = "snapshot")]
     close_find: bool,
+    #[cfg(feature = "snapshot")]
+    show_settings: bool,
 }
 
 fn parse_args() -> anyhow::Result<Args> {
@@ -37,6 +41,7 @@ fn parse_args() -> anyhow::Result<Args> {
         match flag.as_str() {
             "-e" | "--command" => args.command = Some(value()?),
             "--cwd" => args.cwd = Some(value()?.into()),
+            "--settings" => args.settings = Some(value()?.into()),
             "--state" => args.state = Some(value()?.into()),
             #[cfg(feature = "snapshot")]
             "--snapshot" => args.snapshot = Some(value()?.into()),
@@ -56,7 +61,9 @@ fn parse_args() -> anyhow::Result<Args> {
             "--find" => args.find = Some(value()?),
             #[cfg(feature = "snapshot")]
             "--close-find" => args.close_find = true,
-            other => anyhow::bail!("unknown option {other}\nusage: claudex-terminal [-e COMMAND] [--cwd DIR] [--state FILE]"),
+            #[cfg(feature = "snapshot")]
+            "--show-settings" => args.show_settings = true,
+            other => anyhow::bail!("unknown option {other}\nusage: claudex-terminal [-e COMMAND] [--cwd DIR] [--state FILE] [--settings FILE]"),
         }
     }
     Ok(args)
@@ -68,18 +75,25 @@ fn main() -> anyhow::Result<()> {
     let specific = args.command.is_some() || args.cwd.is_some();
     #[cfg(feature = "snapshot")]
     let specific = specific || args.snapshot.is_some();
+    let settings = args.settings.clone().or_else(Settings::default_path);
+    #[cfg(feature = "snapshot")]
+    let settings = settings.filter(|_| args.snapshot.is_none() || args.settings.is_some());
     let store = args.state.clone().or_else(|| if specific { None } else { State::default_path() });
     let saved = store.as_deref().and_then(State::load);
     let cwd = args.cwd.clone().or_else(|| saved.as_ref()?.tabs[0].panes[0].directory());
     let first = Session::spawn(args.command.clone(), cwd, GridSize { cols: 100, rows: 30 })?;
 
     gpui_platform::application().run(move |cx: &mut App| {
+        settings::init(settings, cx);
         view::bind_keys(cx);
         tabs::bind_keys(cx);
         cx.on_action(|_: &Quit, cx| cx.quit());
         cx.on_window_closed(|cx, _| cx.quit()).detach();
         cx.set_menus([
-            Menu::new("Claudex Terminal").items([MenuItem::action("Quit Claudex Terminal", Quit)]),
+            Menu::new("Claudex Terminal").items([
+                MenuItem::action("Settings…", OpenSettings),
+                MenuItem::separator(),
+                MenuItem::action("Quit Claudex Terminal", Quit)]),
             Menu::new("Shell").items([
                 MenuItem::action("New Tab", NewTab),
                 MenuItem::separator(),
@@ -154,7 +168,7 @@ fn main() -> anyhow::Result<()> {
 async fn snapshot(window: WindowHandle<Tabs>, path: PathBuf, args: Args, cx: &mut AsyncApp) -> anyhow::Result<()> {
     use claudex_terminal::tree::Axis;
     use std::time::Duration;
-    let Args { typed, preedit, delay_ms, extra_tabs, splits, find, close_find, .. } = args;
+    let Args { typed, preedit, delay_ms, extra_tabs, splits, find, close_find, show_settings, .. } = args;
     let executor = cx.background_executor().clone();
     let wait = |ms| executor.timer(Duration::from_millis(ms));
     wait(300).await;
@@ -186,6 +200,10 @@ async fn snapshot(window: WindowHandle<Tabs>, path: PathBuf, args: Args, cx: &mu
             window.update(cx, |_, window, cx| terminal.update(cx, |view, cx| view.close_search(window, cx)))?;
             wait(1500).await;
         }
+    }
+    if show_settings {
+        window.update(cx, |tabs, window, cx| tabs.toggle_settings(window, cx))?;
+        wait(2000).await;
     }
     let result = window.update(cx, |_, window, _| window.render_to_image())?.and_then(|image| Ok(image.save(&path)?));
     if let Err(error) = &result {

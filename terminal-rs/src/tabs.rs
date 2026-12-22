@@ -3,6 +3,7 @@
 
 use crate::palette;
 use crate::session::{GridSize, Session};
+use crate::settings_panel::{Closed, SettingsPanel};
 use crate::state::{SavedPane, SavedTab, SavedWindow, State};
 use crate::tree::{Axis, Direction, Tree};
 use crate::view::{Quit, TerminalEvent, TerminalView};
@@ -13,7 +14,7 @@ use gpui::*;
 use std::path::PathBuf;
 use std::time::Duration;
 
-actions!(tabs, [NewTab, Close, NextTab, PreviousTab, SplitRight, SplitDown, FocusLeft, FocusRight, FocusUp, FocusDown]);
+actions!(tabs, [NewTab, Close, NextTab, PreviousTab, SplitRight, SplitDown, FocusLeft, FocusRight, FocusUp, FocusDown, OpenSettings]);
 
 /// Jump to a tab by position; the last position means the last tab.
 #[derive(Clone, PartialEq, Action)]
@@ -32,6 +33,7 @@ const DIVIDER: Pixels = px(8.);
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("cmd-t", NewTab, None),
+        KeyBinding::new("cmd-,", OpenSettings, None),
         KeyBinding::new("cmd-w", Close, None),
         KeyBinding::new("cmd-d", SplitRight, None),
         KeyBinding::new("cmd-shift-d", SplitDown, None),
@@ -95,6 +97,7 @@ pub struct Tabs {
     area: Bounds<Pixels>,
     /// The divider being dragged
     dragging: Option<usize>,
+    settings: Option<(Entity<SettingsPanel>, Subscription)>,
     /// Where to keep the state, and what is there already
     store: Option<PathBuf>,
     stored: Option<State>,
@@ -117,6 +120,7 @@ impl Tabs {
             asking: false,
             area: Bounds::default(),
             dragging: None,
+            settings: None,
             store: None,
             stored: None,
         };
@@ -305,8 +309,23 @@ impl Tabs {
         self.focus_pane(id, window, cx);
     }
 
+    pub fn toggle_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings.is_some() {
+            return self.focus_pane(self.tabs[self.active].focused, window, cx);
+        }
+        self.active().update(cx, |view, cx| view.leave(cx));
+        let panel = cx.new(SettingsPanel::new);
+        panel.focus_handle(cx).focus(window, cx);
+        let closed = cx.subscribe_in(&panel, window, |tabs, _, _: &Closed, window, cx| {
+            tabs.focus_pane(tabs.tabs[tabs.active].focused, window, cx);
+        });
+        self.settings = Some((panel, closed));
+        cx.notify();
+    }
+
     /// Give the keyboard to a terminal in the active tab.
     fn focus_pane(&mut self, id: EntityId, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings = None;
         self.tabs[self.active].focused = id;
         for pane in self.tabs.iter().flat_map(|t| &t.panes) {
             if pane.view.entity_id() != id {
@@ -445,7 +464,8 @@ impl Tabs {
     }
 
     fn bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let line = rgb(0x475569);
+        let theme = palette::theme();
+        let line = rgb(theme.line);
         let button = |id: ElementId, text: &'static str| {
             div()
                 .id(id)
@@ -456,7 +476,7 @@ impl Tabs {
                 .justify_center()
                 .rounded(px(4.))
                 .text_size(px(14.))
-                .hover(|s| s.bg(rgb(0x64748b)))
+                .hover(|s| s.bg(rgb(theme.line)))
                 // Do not also select the tab underneath
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(text)
@@ -482,9 +502,9 @@ impl Tabs {
                 .items_center()
                 .border_r_1()
                 .border_color(line)
-                .map(|s| if active { s.bg(rgb(0x475569)).text_color(rgb(0xffffff)).font_weight(FontWeight::SEMIBOLD) } else { s.hover(|s| s.bg(rgb(0x334155))) })
+                .map(|s| if active { s.bg(rgb(theme.bar_active)).text_color(rgb(theme.bar_strong)).font_weight(FontWeight::SEMIBOLD) } else { s.hover(|s| s.bg(rgb(theme.bar_hover))) })
                 .when(active, |s| {
-                    s.relative().child(div().absolute().top_0().left_0().w_full().h(px(2.)).bg(palette::hsla(palette::CURSOR)))
+                    s.relative().child(div().absolute().top_0().left_0().w_full().h(px(2.)).bg(rgb(theme.accent)))
                 })
                 .on_mouse_down(MouseButton::Left, cx.listener(move |tabs, _, window, cx| {
                     if let Some(index) = tabs.position(id) {
@@ -501,7 +521,7 @@ impl Tabs {
                 .child(div().flex_1().min_w(px(0.)).text_center().truncate().child(tab.label.clone()))
                 // As wide as the close button, which keeps the title centered
                 .child(div().flex_none().w(px(18.)).flex().justify_center().when(tab.bell, |s| {
-                    s.child(div().size(px(6.)).rounded_full().bg(palette::hsla(palette::CURSOR)))
+                    s.child(div().size(px(6.)).rounded_full().bg(rgb(theme.accent)))
                 }))
         });
         div()
@@ -510,11 +530,11 @@ impl Tabs {
             .w_full()
             .flex()
             .items_center()
-            .bg(rgb(0x1e293b))
+            .bg(rgb(theme.bar))
             .border_b_1()
             .border_color(line)
             .text_size(px(13.))
-            .text_color(rgb(0xcbd5e1))
+            .text_color(rgb(theme.bar_text))
             .children(tabs)
             .child(
                 div().flex_none().px(px(6.)).child(
@@ -549,7 +569,7 @@ impl Tabs {
         let tabs = cx.entity();
         let panes = tab.tree.panes().into_iter().filter_map(|(id, rect)| {
             let view = tab.pane(id)?.clone();
-            let line = if id == tab.focused { palette::hsla(palette::CURSOR) } else { rgb(0x334155).into() };
+            let line = rgb(if id == tab.focused { palette::theme().accent } else { palette::theme().bar_hover });
             Some(
                 div()
                     .absolute()
@@ -630,6 +650,8 @@ impl Render for Tabs {
             .size_full()
             .flex()
             .flex_col()
+            .relative()
+            .on_action(cx.listener(|tabs, _: &OpenSettings, window, cx| tabs.toggle_settings(window, cx)))
             .on_action(cx.listener(|tabs, _: &NewTab, window, cx| tabs.new_tab(window, cx)))
             .on_action(cx.listener(|tabs, _: &Close, window, cx| tabs.close_pane(window, cx)))
             .on_action(cx.listener(|tabs, _: &SplitRight, window, cx| tabs.split(Axis::Horizontal, window, cx)))
@@ -651,6 +673,7 @@ impl Render for Tabs {
             }))
             .when(self.tabs.len() > 1, |s| s.child(self.bar(cx)))
             .child(self.panes(cx))
+            .children(self.settings.as_ref().map(|(panel, _)| panel.clone()))
     }
 }
 
@@ -961,5 +984,42 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(state(&tabs, cx), (0, 1));
         assert_eq!(tabs.read_with(cx, |t, _| t.tabs[0].tree.panes().len()), 1);
+    }
+
+    #[gpui::test]
+    fn settings_apply_to_every_terminal(cx: &mut TestAppContext) {
+        use crate::settings::{self, Settings};
+        let path = std::env::temp_dir().join(format!("claudex-panel-{}.json", std::process::id()));
+        cx.update(|cx| settings::init(Some(path.clone()), cx));
+        let (tabs, written, cx) = open(cx);
+        let sizes = |cx: &mut VisualTestContext| {
+            tabs.read_with(cx, |t, cx| t.tabs.iter().flat_map(|t| &t.panes).map(|p| p.view.read(cx).font_size()).collect::<Vec<_>>())
+        };
+        cx.simulate_keystrokes("cmd-d cmd-t cmd-=");
+        assert_eq!(sizes(cx), [13., 13., 14.]);
+        cx.simulate_keystrokes("cmd-,");
+        for _ in 0..2 {
+            let larger = cx.debug_bounds("larger").unwrap().center();
+            cx.simulate_click(larger, Modifiers::default());
+        }
+        assert_eq!(sizes(cx), [15., 15., 15.]);
+        // Typing does not reach the terminal until the panel is closed
+        cx.simulate_keystrokes("enter a escape enter");
+        assert_eq!(typed(&written, 2), "\r");
+        // New terminals and the default size follow the setting
+        cx.simulate_keystrokes("cmd-= cmd-0 cmd-t");
+        assert_eq!(sizes(cx), [15., 15., 15., 15.]);
+        let saved = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert!(saved.contains("\"font_size\": 15.0"));
+
+        // More history can be kept from now on
+        cx.update(|_, cx| Settings::update(cx, |s| s.history = 50_000));
+        feed(&tabs, 0, &"줄\r\n".repeat(20_000), cx);
+        tabs.read_with(cx, |t, cx| {
+            use alacritty_terminal::grid::Dimensions;
+            assert!(t.tabs[0].view().read(cx).session().term.lock().history_size() > 19_000);
+        });
+        std::fs::remove_file(&path).unwrap();
     }
 }

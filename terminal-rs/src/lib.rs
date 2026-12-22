@@ -8,6 +8,8 @@ pub mod palette;
 pub mod process;
 pub mod search;
 pub mod session;
+pub mod settings;
+pub mod settings_panel;
 pub mod state;
 pub mod tabs;
 pub mod transcript;
