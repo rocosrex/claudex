@@ -4,7 +4,7 @@ All notable changes to Claudex will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [Unreleased]
+## [1.12.0] - 2026-12-22
 
 ### Added
 - **Collapsible main pane** — a toggle icon at the top right of the project navigation (or `Cmd+B`) hides the pane on the right and shrinks the window to just the navigation; toggling again restores the window size. Opening a project, view, file, Settings or the bottom terminal expands it automatically. The state persists across launches, and running terminals keep their size while hidden
