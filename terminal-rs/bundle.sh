@@ -1,5 +1,6 @@
 #!/bin/sh
 # Build a double-clickable app: target/Claudex Terminal.app
+# "./bundle.sh install" also puts it in /Applications
 set -e
 cd "$(dirname "$0")"
 cargo build --release
@@ -29,3 +30,14 @@ if [ -e "$DEST" ]; then mv "$DEST" target/bundle/previous.app; fi
 mv "$APP" "$DEST"
 rm -rf target/bundle
 echo "Built: $PWD/$DEST"
+
+if [ "$1" = install ]; then
+  INSTALLED="/Applications/Claudex Terminal.app"
+  NEW="/Applications/.Claudex Terminal.new.app"
+  rm -rf "$NEW"
+  ditto "$DEST" "$NEW"
+  codesign --verify "$NEW"
+  rm -rf "$INSTALLED"
+  mv "$NEW" "$INSTALLED"
+  echo "Installed: $INSTALLED"
+fi

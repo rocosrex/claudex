@@ -2,6 +2,7 @@
 
 use crate::frame::Frame;
 use crate::field::{Field, FieldEvent};
+use crate::links::{self, Link};
 use crate::search::{self, Match};
 use crate::settings::{self, FONT_SIZES, HISTORY, Settings};
 use crate::transcript::{self, State as Transcript};
@@ -149,6 +150,10 @@ pub struct TerminalView {
     search: Option<Search>,
     last_query: Option<Entity<Field>>,
     transcript: Transcript,
+    /// Under the mouse while ⌘ is held
+    link: Option<Link>,
+    /// Pressed, and opened if the button is also released on it
+    pressed_link: Option<Link>,
     #[cfg(test)]
     pretend_claude: bool,
 }
@@ -203,6 +208,8 @@ impl TerminalView {
             search: None,
             last_query: None,
             transcript: Transcript::Closed,
+            link: None,
+            pressed_link: None,
             #[cfg(test)]
             pretend_claude: false,
         }
@@ -670,6 +677,15 @@ impl TerminalView {
         }
     }
 
+    fn link_at(&self, position: Point<Pixels>, mods: &Modifiers) -> Option<Link> {
+        if !mods.platform || !self.bounds.contains(&position) {
+            return None;
+        }
+        let (col, row, _) = self.cell_at(position);
+        let term = self.session.term.lock();
+        links::at(&term, viewport_to_point(term.grid().display_offset(), GridPoint::new(row, Column(col))))
+    }
+
     fn on_mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(search) = &mut self.search {
             search.typing = false;
@@ -678,6 +694,10 @@ impl TerminalView {
         // Clicking elsewhere ends the composition, as in any macOS text view
         self.commit_preedit(cx);
         cx.emit(TerminalEvent::Clicked);
+        self.pressed_link = self.link_at(event.position, &event.modifiers).filter(|_| event.button == MouseButton::Left);
+        if self.pressed_link.is_some() {
+            return cx.notify();
+        }
         let button = match event.button {
             MouseButton::Left => mouse::LEFT,
             MouseButton::Middle => mouse::MIDDLE,
@@ -705,6 +725,12 @@ impl TerminalView {
     }
 
     fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if event.modifiers.platform || self.link.is_some() {
+            cx.notify(); // finds the link when drawing
+        }
+        if self.pressed_link.is_some() {
+            return;
+        }
         let (col, row, side) = self.cell_at(event.position);
         if self.selecting && event.pressed_button == Some(MouseButton::Left) {
             let mut term = self.session.term.lock();
@@ -736,6 +762,11 @@ impl TerminalView {
     }
 
     fn on_mouse_up(&mut self, event: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(link) = self.pressed_link.take()
+            && self.link_at(event.position, &event.modifiers).is_some_and(|l| l.url == link.url)
+        {
+            cx.open_url(&link.url);
+        }
         if let Some(button) = self.pressed.take() {
             self.send_mouse(button, event.position, true, &event.modifiers);
         }
@@ -943,13 +974,12 @@ fn block_element(text: &str) -> Option<Vec<[f32; 4]>> {
     })
 }
 
-/// Row, column and width of each match in view. Found again for every frame,
-/// so that the marks never lag behind scrolling output.
-fn visible_matches<T>(term: &Term<T>, query: &str) -> Vec<(usize, usize, usize)> {
+/// Row, column and width of the parts that are in view.
+fn visible_spans<T>(term: &Term<T>, found: impl IntoIterator<Item = Match>) -> Vec<(usize, usize, usize)> {
     let top = viewport_to_point(term.grid().display_offset(), GridPoint::new(0, Column(0))).line;
     let bottom = top + term.screen_lines() - 1;
     let mut spans = Vec::new();
-    for found in search::find(term, query, top, bottom) {
+    for found in found {
         let mut line = found.start.line.max(top);
         while line <= found.end.line.min(bottom) {
             let from = if line == found.start.line { found.start.column.0 } else { 0 };
@@ -961,17 +991,24 @@ fn visible_matches<T>(term: &Term<T>, query: &str) -> Vec<(usize, usize, usize)>
     spans
 }
 
+/// Found again for every frame, so that the marks never lag behind scrolling
+/// output.
+fn visible_matches<T>(term: &Term<T>, query: &str) -> Vec<(usize, usize, usize)> {
+    let top = viewport_to_point(term.grid().display_offset(), GridPoint::new(0, Column(0))).line;
+    visible_spans(term, search::find(term, query, top, top + term.screen_lines() - 1))
+}
+
 fn paint(view: &Entity<TerminalView>, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
     let focus = view.read(cx).focus.clone();
     window.handle_input(&focus, ElementInputHandler::new(bounds, view.clone()), cx);
     let focused = focus.is_focused(window) && window.is_window_active();
 
-    let (frame, metrics, fonts, preedit, matches) = {
+    let (frame, metrics, fonts, preedit, matches, link) = {
         let v = view.read(cx);
         let Some(metrics) = v.metrics else { return };
         let term = v.session.term.lock();
         let query = v.search.as_ref().map(|s| s.field.read(cx).text());
-        (Frame::new(&*term), metrics, v.fonts.clone(), v.preedit.clone(), query.map(|q| visible_matches(&term, &q)))
+        (Frame::new(&*term), metrics, v.fonts.clone(), v.preedit.clone(), query.map(|q| visible_matches(&term, &q)), visible_spans(&term, v.link.as_ref().map(|l| l.cells)))
     };
     let p = Painter { fonts: &fonts, metrics, origin: bounds.origin };
 
@@ -1035,6 +1072,11 @@ fn paint(view: &Entity<TerminalView>, bounds: Bounds<Pixels>, window: &mut Windo
         }
     }
 
+    for (row, col, width) in link {
+        let rect = p.rect(row, col, width);
+        window.paint_quad(fill(Bounds::new(rect.origin + point(px(0.), metrics.baseline + px(2.)), size(rect.size.width, px(1.5))), accent));
+    }
+
     if let Some(preedit) = preedit {
         let (row, caret) = frame.caret;
         let mut col = view.read(cx).preedit_col(caret, &preedit.text);
@@ -1060,7 +1102,10 @@ fn paint(view: &Entity<TerminalView>, bounds: Bounds<Pixels>, window: &mut Windo
 }
 
 impl Render for TerminalView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The text may have moved under a mouse that did not
+        self.link = self.link_at(window.mouse_position(), &window.modifiers());
+        let theme = palette::theme();
         let view = cx.entity();
         let layout_view = view.clone();
         div()
@@ -1070,7 +1115,8 @@ impl Render for TerminalView {
             .bg(rgb(palette::theme().background))
             .key_context("Terminal")
             .track_focus(&self.focus)
-            .cursor(CursorStyle::IBeam)
+            .cursor(if self.link.is_some() { CursorStyle::PointingHand } else { CursorStyle::IBeam })
+            .on_modifiers_changed(cx.listener(|_, _, _, cx| cx.notify()))
             .on_key_down(cx.listener(Self::on_key_down))
             .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::paste))
@@ -1098,6 +1144,25 @@ impl Render for TerminalView {
                 )
                 .size_full(),
             )
+            // The text of a link can say anything, so show where it leads
+            .when_some(self.link.as_ref(), |s, link| {
+                s.child(
+                    div()
+                        .debug_selector(|| "link".into())
+                        .absolute()
+                        .left_0()
+                        .bottom_0()
+                        .max_w_full()
+                        .px(px(8.))
+                        .py(px(3.))
+                        .truncate()
+                        .rounded_tr(px(6.))
+                        .bg(rgb(theme.bar))
+                        .text_size(px(12.))
+                        .text_color(rgb(theme.bar_strong))
+                        .child(link.url.clone()),
+                )
+            })
             .when_some(self.search_bar(cx), |s, bar| s.child(bar))
     }
 }
@@ -1467,6 +1532,27 @@ mod tests {
         assert_eq!(typed(&written), "\x7f");
         click(field, cx);
         cx.simulate_keystrokes("backspace left tab ctrl-c");
+        assert_eq!(typed(&written), "");
+    }
+
+    #[gpui::test]
+    fn command_click_opens_links_even_in_programs_that_own_the_mouse(cx: &mut TestAppContext) {
+        let (view, written, cx) = open(cx, "문서: https://example.com/a에서 보기\x1b[?1003h\x1b[?1006h");
+        let (link, text) = (at(&view, cx, 10.5, 0.5), at(&view, cx, 1.5, 0.5));
+        let command = Modifiers { platform: true, ..Default::default() };
+        cx.simulate_click(link, Modifiers::default());
+        assert_eq!(typed(&written), "\x1b[<0;11;1M\x1b[<0;11;1m");
+        assert_eq!(cx.opened_url(), None);
+        // Released somewhere else: changed their mind
+        cx.simulate_mouse_down(link, MouseButton::Left, command);
+        cx.simulate_mouse_up(text, MouseButton::Left, command);
+        assert_eq!(cx.opened_url(), None);
+        cx.simulate_mouse_move(link, None, command);
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("link").is_some(), "shows the address");
+        written.lock().unwrap().clear();
+        cx.simulate_click(link, command);
+        assert_eq!(cx.opened_url().as_deref(), Some("https://example.com/a"));
         assert_eq!(typed(&written), "");
     }
 }

@@ -31,6 +31,9 @@ struct Args {
     close_find: bool,
     #[cfg(feature = "snapshot")]
     show_settings: bool,
+    /// Hold Command with the mouse at x,y
+    #[cfg(feature = "snapshot")]
+    hover: Option<String>,
 }
 
 fn parse_args() -> anyhow::Result<Args> {
@@ -63,6 +66,8 @@ fn parse_args() -> anyhow::Result<Args> {
             "--close-find" => args.close_find = true,
             #[cfg(feature = "snapshot")]
             "--show-settings" => args.show_settings = true,
+            #[cfg(feature = "snapshot")]
+            "--hover" => args.hover = Some(value()?),
             other => anyhow::bail!("unknown option {other}\nusage: claudex-terminal [-e COMMAND] [--cwd DIR] [--state FILE] [--settings FILE]"),
         }
     }
@@ -168,7 +173,7 @@ fn main() -> anyhow::Result<()> {
 async fn snapshot(window: WindowHandle<Tabs>, path: PathBuf, args: Args, cx: &mut AsyncApp) -> anyhow::Result<()> {
     use claudex_terminal::tree::Axis;
     use std::time::Duration;
-    let Args { typed, preedit, delay_ms, extra_tabs, splits, find, close_find, show_settings, .. } = args;
+    let Args { typed, preedit, delay_ms, extra_tabs, splits, find, close_find, show_settings, hover, .. } = args;
     let executor = cx.background_executor().clone();
     let wait = |ms| executor.timer(Duration::from_millis(ms));
     wait(300).await;
@@ -204,6 +209,14 @@ async fn snapshot(window: WindowHandle<Tabs>, path: PathBuf, args: Args, cx: &mu
     if show_settings {
         window.update(cx, |tabs, window, cx| tabs.toggle_settings(window, cx))?;
         wait(2000).await;
+    }
+    if let Some((x, y)) = hover.as_deref().and_then(|h| h.split_once(',')) {
+        let position = point(px(x.parse()?), px(y.parse()?));
+        let modifiers = Modifiers { platform: true, ..Default::default() };
+        window.update(cx, |_, window, cx| {
+            window.dispatch_event(PlatformInput::MouseMove(MouseMoveEvent { position, modifiers, pressed_button: None }), cx);
+        })?;
+        wait(300).await;
     }
     let result = window.update(cx, |_, window, _| window.render_to_image())?.and_then(|image| Ok(image.save(&path)?));
     if let Err(error) = &result {

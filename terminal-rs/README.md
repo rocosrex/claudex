@@ -6,6 +6,7 @@ It is independent of the Electron app in the parent folder.
 
 ```bash
 ./bundle.sh                            # build "target/Claudex Terminal.app"
+./bundle.sh install                    # and put it in /Applications
 cargo run --release                    # login shell
 cargo run --release -- -e claude --cwd ~/some/project
 cargo test --features snapshot         # Hangul, input method, selection, keys
@@ -32,6 +33,11 @@ The bar appears with the second tab. A title shows the folder and the program
 running there (`tabs.rs`, `process.rs`); a dot means that a background tab rang
 the bell. Drag the line between panes to resize them (`tree.rs`). Closing a
 pane, a tab or the window asks first if a program is still running.
+
+## Links
+
+Hold ⌘ to see the link under the mouse and where it leads, and click to open
+it. Only web and mail addresses are opened (`links.rs`).
 
 ## Settings
 
@@ -71,6 +77,6 @@ searched; Esc returns to the prompt (`transcript.rs`).
 
 ## Not done yet
 
-Reordering tabs by dragging, clickable links, cursor blinking, SSH.
+Reordering tabs by dragging, cursor blinking, SSH.
 While composing in the middle of a line, the character under the caret is
 covered until the syllable is committed.

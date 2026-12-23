@@ -18,7 +18,7 @@ pub const LEAVE: &[u8] = b"\x1b";
 const FOOTER: &str = "Showing detailed transcript";
 const FOOTER_ROWS: usize = 4;
 /// Marks lines that belong to an earlier export
-const TAG: &str = "claudex:searched";
+pub const TAG: &str = "claudex:searched";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum State {

@@ -20,6 +20,64 @@ fn wraps<T>(term: &Term<T>, line: Line) -> bool {
     term.grid()[line][term.last_column()].flags.contains(Flags::WRAPLINE)
 }
 
+/// A line as the program wrote it, however many rows it takes.
+#[derive(Default)]
+pub struct LogicalLine {
+    pub text: String,
+    /// Where each cell's text starts, and the cell with its width
+    cells: Vec<(usize, Point, usize)>,
+}
+
+impl LogicalLine {
+    /// The cells that show these bytes of `text`; the range is not empty.
+    pub fn cells(&self, bytes: std::ops::Range<usize>) -> Match {
+        let cell_at = |byte: usize| self.cells[self.cells.partition_point(|c| c.0 <= byte) - 1];
+        let (_, start, _) = cell_at(bytes.start);
+        let (_, mut end, width) = cell_at(bytes.end - 1);
+        end.column += width - 1;
+        Match { start, end }
+    }
+}
+
+pub fn logical_start<T>(term: &Term<T>, mut line: Line) -> Line {
+    while line > term.topmost_line() && wraps(term, line - 1i32) {
+        line -= 1i32;
+    }
+    line
+}
+
+/// Reads the composed text from this row on into `into`, whose memory is
+/// reused, and returns the row after it.
+pub fn logical_line<T>(term: &Term<T>, mut line: Line, lowercase: bool, into: &mut LogicalLine) -> Line {
+    let LogicalLine { text, cells } = into;
+    text.clear();
+    cells.clear();
+    loop {
+        let row = &term.grid()[line];
+        for col in 0..term.columns() {
+            let cell = &row[Column(col)];
+            if cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
+                continue;
+            }
+            let width = if cell.flags.contains(Flags::WIDE_CHAR) { 2 } else { 1 };
+            cells.push((text.len(), Point::new(line, Column(col)), width));
+            match cell.zerowidth() {
+                None if cell.c == '\t' || cell.c == '\0' => text.push(' '),
+                None if !lowercase => text.push(cell.c),
+                None if cell.c.is_ascii() => text.push(cell.c.to_ascii_lowercase()),
+                None => text.extend(cell.c.to_lowercase()),
+                some if lowercase => text.push_str(&hangul::cluster(cell.c, some).to_lowercase()),
+                some => text.push_str(&hangul::cluster(cell.c, some)),
+            }
+        }
+        let more = wraps(term, line) && line < term.bottommost_line();
+        line += 1i32;
+        if !more {
+            return line;
+        }
+    }
+}
+
 /// Matches in reading order, ignoring case. Lines are completed to whole
 /// wrapped lines, so a match may reach outside `first..=last`.
 pub fn find<T>(term: &Term<T>, query: &str, first: Line, last: Line) -> Vec<Match> {
@@ -28,47 +86,12 @@ pub fn find<T>(term: &Term<T>, query: &str, first: Line, last: Line) -> Vec<Matc
     if query.is_empty() {
         return found;
     }
-    let (top, bottom) = (term.topmost_line(), term.bottommost_line());
-    let (mut line, last) = (first.max(top), last.min(bottom));
-    while line > top && wraps(term, line - 1i32) {
-        line -= 1i32;
-    }
-
-    let mut text = String::new();
-    // Where each cell's text starts, and the cell with its width
-    let mut cells: Vec<(usize, Point, usize)> = Vec::new();
-    while line <= last {
-        text.clear();
-        cells.clear();
-        loop {
-            let row = &term.grid()[line];
-            for col in 0..term.columns() {
-                let cell = &row[Column(col)];
-                if cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
-                    continue;
-                }
-                let width = if cell.flags.contains(Flags::WIDE_CHAR) { 2 } else { 1 };
-                cells.push((text.len(), Point::new(line, Column(col)), width));
-                match cell.zerowidth() {
-                    None if cell.c == '\t' || cell.c == '\0' => text.push(' '),
-                    None if cell.c.is_ascii() => text.push(cell.c.to_ascii_lowercase()),
-                    None => text.extend(cell.c.to_lowercase()),
-                    some => text.push_str(&hangul::cluster(cell.c, some).to_lowercase()),
-                }
-            }
-            let more = wraps(term, line) && line < bottom;
-            line += 1i32;
-            if !more {
-                break;
-            }
-        }
-        for (at, _) in text.match_indices(&query) {
-            let cell_at = |byte: usize| cells[cells.partition_point(|c| c.0 <= byte) - 1];
-            let (_, start, _) = cell_at(at);
-            let (_, mut end, width) = cell_at(at + query.len() - 1);
-            end.column += width - 1;
-            found.push(Match { start, end });
-        }
+    let last = last.min(term.bottommost_line());
+    let mut next = logical_start(term, first.max(term.topmost_line()));
+    let mut line = LogicalLine::default();
+    while next <= last {
+        next = logical_line(term, next, true, &mut line);
+        found.extend(line.text.match_indices(&query).map(|(at, _)| line.cells(at..at + query.len())));
     }
     found
 }
