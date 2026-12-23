@@ -31,7 +31,7 @@ cargo run --features snapshot -- -e claude --snapshot out.png --delay 8000 --typ
 
 The bar appears with the second tab. A title shows the folder and the program
 running there (`tabs.rs`, `process.rs`); a dot means that a background tab rang
-the bell. Drag the line between panes to resize them (`tree.rs`). Closing a
+the bell. Drag a tab to move it. Drag the line between panes to resize them (`tree.rs`). Closing a
 pane, a tab or the window asks first if a program is still running.
 
 ## Links
@@ -77,6 +77,6 @@ searched; Esc returns to the prompt (`transcript.rs`).
 
 ## Not done yet
 
-Reordering tabs by dragging, cursor blinking, SSH.
+Cursor blinking, SSH.
 While composing in the middle of a line, the character under the caret is
 covered until the syllable is committed.

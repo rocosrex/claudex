@@ -30,6 +30,16 @@ const MIN_PANE: Pixels = px(80.);
 /// Easier to grab than the line that is drawn
 const DIVIDER: Pixels = px(8.);
 
+/// The tab being dragged along the bar, by its id. The tab itself moves, so
+/// nothing is drawn at the mouse.
+struct DraggedTab(usize);
+
+impl Render for DraggedTab {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        Empty
+    }
+}
+
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("cmd-t", NewTab, None),
@@ -353,6 +363,22 @@ impl Tabs {
         self.focus_pane(focused, window, cx);
     }
 
+    /// Move a tab to where the mouse is over the tabs, which are equally wide.
+    fn drag_tab(&mut self, id: usize, x: Pixels, bar: Bounds<Pixels>, cx: &mut Context<Self>) {
+        // It may have been closed by its program meanwhile
+        let Some(from) = self.position(id) else { return };
+        let last = self.tabs.len() - 1;
+        let to = (((x - bar.left()) / bar.size.width * self.tabs.len() as f32).max(0.) as usize).min(last);
+        if from == to {
+            return;
+        }
+        let active = self.tabs[self.active].id;
+        let tab = self.tabs.remove(from);
+        self.tabs.insert(to, tab);
+        self.active = self.position(active).unwrap_or(to);
+        cx.notify();
+    }
+
     fn step(&mut self, by: isize, window: &mut Window, cx: &mut Context<Self>) {
         let index = (self.active as isize + by).rem_euclid(self.tabs.len() as isize);
         self.select(index as usize, window, cx);
@@ -511,6 +537,7 @@ impl Tabs {
                         tabs.select(index, window, cx);
                     }
                 }))
+                .on_drag(DraggedTab(id), |tab, _, _, cx| cx.new(|_| DraggedTab(tab.0)))
                 .on_mouse_down(MouseButton::Middle, cx.listener(move |tabs, _, window, cx| close(tabs, window, cx)))
                 .child(
                     button(("close", id).into(), "×")
@@ -535,7 +562,18 @@ impl Tabs {
             .border_color(line)
             .text_size(px(13.))
             .text_color(rgb(theme.bar_text))
-            .children(tabs)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .h_full()
+                    .flex()
+                    .on_drag_move(cx.listener(|tabs, event: &DragMoveEvent<DraggedTab>, _, cx| {
+                        let id = event.drag(cx).0;
+                        tabs.drag_tab(id, event.event.position.x, event.bounds, cx);
+                    }))
+                    .children(tabs),
+            )
             .child(
                 div().flex_none().px(px(6.)).child(
                     button("new-tab".into(), "+")
@@ -1021,5 +1059,61 @@ mod tests {
             assert!(t.tabs[0].view().read(cx).session().term.lock().history_size() > 19_000);
         });
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[gpui::test]
+    fn tabs_can_be_dragged_to_another_place(cx: &mut TestAppContext) {
+        let (tabs, written, cx) = open(cx);
+        cx.simulate_keystrokes("cmd-t cmd-t cmd-t");
+        let order = |cx: &mut VisualTestContext| tabs.read_with(cx, |t, _| (t.tabs.iter().map(|t| t.id).collect::<Vec<_>>(), t.tabs[t.active].id));
+        let (ids, _) = order(cx);
+        let [a, b, c, d] = ids[..] else { panic!("{ids:?}") };
+        // Programs that follow the mouse do not see any of this
+        for tab in 0..4 {
+            feed(&tabs, tab, "\x1b[?1003h\x1b[?1006h", cx);
+        }
+        let left = Some(MouseButton::Left);
+        let center = |cx: &mut VisualTestContext, selector| cx.debug_bounds(selector).unwrap().center();
+        let (first, third, last) = (center(cx, "tab-0"), center(cx, "tab-2"), center(cx, "tab-3"));
+
+        cx.simulate_mouse_down(first, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_move(first + point(px(10.), px(0.)), left, Modifiers::default());
+        assert_eq!(order(cx), (vec![a, b, c, d], a), "still over its own place");
+        cx.simulate_mouse_move(third, left, Modifiers::default());
+        assert_eq!(order(cx), (vec![b, c, a, d], a), "moves along while dragging");
+        // Leaving the bar downwards, and past the last tab
+        cx.simulate_mouse_move(last + point(px(0.), px(200.)), left, Modifiers::default());
+        cx.simulate_mouse_move(last + point(px(2000.), px(200.)), left, Modifiers::default());
+        assert_eq!(order(cx), (vec![b, c, d, a], a));
+        cx.simulate_mouse_up(last + point(px(0.), px(200.)), MouseButton::Left, Modifiers::default());
+        assert!(written.borrow().iter().all(|w| w.lock().unwrap().is_empty()), "mouse reached a program");
+
+        // Released: moving on changes nothing, and typing goes to the same tab
+        cx.simulate_mouse_move(first, None, Modifiers::default());
+        assert_eq!(order(cx), (vec![b, c, d, a], a));
+        cx.simulate_keystrokes("enter");
+        assert_eq!(typed(&written, 0), "\r");
+        // Shortcuts follow the new order, and closing works after a drag
+        cx.simulate_keystrokes("cmd-1");
+        assert_eq!(order(cx).1, b);
+        let close = center(cx, "close-0");
+        cx.simulate_click(close, Modifiers::default());
+        assert_eq!(order(cx).0, [c, d, a]);
+    }
+
+    #[gpui::test]
+    fn a_tab_that_ends_while_dragged_is_forgotten(cx: &mut TestAppContext) {
+        let (tabs, _written, cx) = open(cx);
+        cx.simulate_keystrokes("cmd-t cmd-t");
+        let first = cx.debug_bounds("tab-0").unwrap().center();
+        let last = cx.debug_bounds("tab-2").unwrap().center();
+        let left = Some(MouseButton::Left);
+        cx.simulate_mouse_down(first, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_move(first + point(px(10.), px(0.)), left, Modifiers::default());
+        tabs.update_in(cx, |t, window, cx| t.remove(0, window, cx));
+        let ids = tabs.read_with(cx, |t, _| t.tabs.iter().map(|t| t.id).collect::<Vec<_>>());
+        cx.simulate_mouse_move(last, left, Modifiers::default());
+        cx.simulate_mouse_up(last, MouseButton::Left, Modifiers::default());
+        assert_eq!(tabs.read_with(cx, |t, _| t.tabs.iter().map(|t| t.id).collect::<Vec<_>>()), ids);
     }
 }
