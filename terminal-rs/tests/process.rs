@@ -1,7 +1,7 @@
 //! Real shells: what tabs know about the programs running in them.
 
-use claudex_terminal::process::parent_and_name;
-use claudex_terminal::session::{GridSize, Session};
+use claudex_terminal::terminal::process::parent_and_name;
+use claudex_terminal::terminal::session::{GridSize, Session};
 use std::time::{Duration, Instant};
 
 const GRID: GridSize = GridSize { cols: 80, rows: 24 };

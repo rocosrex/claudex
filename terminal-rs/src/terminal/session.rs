@@ -8,7 +8,7 @@ use alacritty_terminal::term::{Config, Osc52, Term};
 use alacritty_terminal::tty::{self, Shell};
 use alacritty_terminal::vte::ansi::Processor;
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
-use crate::process;
+use crate::terminal::process;
 use crate::settings::HISTORY;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -133,6 +133,11 @@ impl Session {
     /// Lines to keep above the screen.
     pub fn set_history(&self, lines: usize) {
         self.term.lock().set_options(config(lines));
+    }
+
+    /// Whether something waits for input after a prompt on its line.
+    pub fn has_prompt(&self) -> bool {
+        self.term.lock().grid().cursor.point.column.0 > 0
     }
 
     pub fn has_process(&self) -> bool {

@@ -1,20 +1,21 @@
-//! One window with several terminals: tabs, each split into panes. The bar is
-//! hidden while there is only one tab, like Terminal.app.
+//! The terminals of one project: tabs, each split into panes. The bar is hidden
+//! while there is only one tab, like Terminal.app.
 
 use crate::palette;
-use crate::session::{GridSize, Session};
-use crate::settings_panel::{Closed, SettingsPanel};
-use crate::state::{SavedPane, SavedTab, SavedWindow, State};
-use crate::tree::{Axis, Direction, Tree};
-use crate::view::{Quit, TerminalEvent, TerminalView};
+use crate::terminal::session::{GridSize, Session};
+use crate::state::{SavedPane, SavedTab};
+use crate::terminal::tree::{Axis, Direction, Tree};
+use crate::terminal::view::{TerminalEvent, TerminalView};
 use alacritty_terminal::event::Event;
 use futures::channel::mpsc::UnboundedReceiver;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
-use std::path::PathBuf;
+use std::cell::Cell;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::Duration;
 
-actions!(tabs, [NewTab, Close, NextTab, PreviousTab, SplitRight, SplitDown, FocusLeft, FocusRight, FocusUp, FocusDown, OpenSettings]);
+actions!(tabs, [NewTab, Close, NextTab, PreviousTab, SplitRight, SplitDown, FocusLeft, FocusRight, FocusUp, FocusDown]);
 
 /// Jump to a tab by position; the last position means the last tab.
 #[derive(Clone, PartialEq, Action)]
@@ -43,7 +44,6 @@ impl Render for DraggedTab {
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("cmd-t", NewTab, None),
-        KeyBinding::new("cmd-,", OpenSettings, None),
         KeyBinding::new("cmd-w", Close, None),
         KeyBinding::new("cmd-d", SplitRight, None),
         KeyBinding::new("cmd-shift-d", SplitDown, None),
@@ -51,7 +51,6 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-alt-right", FocusRight, None),
         KeyBinding::new("cmd-alt-up", FocusUp, None),
         KeyBinding::new("cmd-alt-down", FocusDown, None),
-        KeyBinding::new("cmd-shift-w", Quit, None),
         KeyBinding::new("ctrl-tab", NextTab, None),
         KeyBinding::new("ctrl-shift-tab", PreviousTab, None),
         KeyBinding::new("cmd-shift-]", NextTab, None),
@@ -64,7 +63,80 @@ pub fn bind_keys(cx: &mut App) {
 }
 
 pub type Opened = (Session, UnboundedReceiver<Event>);
-type Opener = Box<dyn Fn(Option<PathBuf>, GridSize) -> anyhow::Result<Opened>>;
+
+/// Starts a command, or a shell in a folder.
+type Open = dyn Fn(Option<String>, Option<PathBuf>, GridSize) -> anyhow::Result<Opened>;
+
+/// What all terminals of a window have in common.
+#[derive(Clone)]
+pub struct Shared {
+    /// Starts a shell
+    open: Rc<Open>,
+    /// Instead of a shell: connects to the computer of an SSH project
+    command: Option<String>,
+    /// A question is on the screen
+    asking: Rc<Cell<bool>>,
+}
+
+impl Shared {
+    pub fn new(open: impl Fn(Option<String>, Option<PathBuf>, GridSize) -> anyhow::Result<Opened> + 'static) -> Self {
+        Self { open: Rc::new(open), command: None, asking: Rc::default() }
+    }
+
+    /// For the terminals of one project.
+    pub fn with_command(&self, command: Option<String>) -> Self {
+        Self { command, ..self.clone() }
+    }
+
+    pub fn try_open(&self, directory: Option<PathBuf>, grid: GridSize) -> anyhow::Result<Opened> {
+        (self.open)(self.command.clone(), directory, grid)
+    }
+
+    /// Tells the user if it fails.
+    pub fn open(&self, directory: Option<PathBuf>, grid: GridSize, window: &mut Window, cx: &mut App) -> Option<Opened> {
+        match self.try_open(directory, grid) {
+            Ok(opened) => Some(opened),
+            Err(error) => {
+                drop(window.prompt(PromptLevel::Critical, "Could not open a new terminal", Some(&format!("{error:#}")), &["OK"], cx));
+                None
+            }
+        }
+    }
+
+    /// Ask before programs are stopped.
+    pub fn ask<T: 'static>(
+        &self,
+        question: &str,
+        running: &[String],
+        window: &mut Window,
+        cx: &mut Context<T>,
+        then: impl FnOnce(&mut T, &mut Window, &mut Context<T>) + 'static,
+    ) {
+        if self.asking.replace(true) {
+            return;
+        }
+        let asking = self.asking.clone();
+        let detail = format!("Still running, and will be stopped: {}", running.join(", "));
+        let answer = window.prompt(PromptLevel::Warning, question, Some(&detail), &["Close", "Cancel"], cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let close = answer.await == Ok(0);
+            asking.set(false);
+            this.update_in(cx, |this, window, cx| {
+                if close {
+                    then(this, window, cx);
+                }
+            })
+        })
+        .detach_and_log_err(cx);
+    }
+}
+
+pub enum TabsEvent {
+    /// A terminal took the keyboard
+    Focused,
+    /// The last terminal was closed; there is nothing left to show
+    Empty,
+}
 
 struct Pane {
     view: Entity<TerminalView>,
@@ -100,72 +172,128 @@ pub struct Tabs {
     tabs: Vec<Tab>,
     active: usize,
     next_id: usize,
-    open: Opener,
-    window_title: SharedString,
-    asking: bool,
+    shared: Shared,
+    /// On the screen, and may take the keyboard
+    front: bool,
     /// Where the panes are drawn
     area: Bounds<Pixels>,
     /// The divider being dragged
     dragging: Option<usize>,
-    settings: Option<(Entity<SettingsPanel>, Subscription)>,
-    /// Where to keep the state, and what is there already
-    store: Option<PathBuf>,
-    stored: Option<State>,
 }
 
-impl Tabs {
-    /// `open` starts the shell for each further terminal.
-    pub fn new(
-        first: Opened,
-        open: impl Fn(Option<PathBuf>, GridSize) -> anyhow::Result<Opened> + 'static,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        let mut this = Self {
-            tabs: Vec::new(),
-            active: 0,
-            next_id: 0,
-            open: Box::new(open),
-            window_title: SharedString::default(),
-            asking: false,
-            area: Bounds::default(),
-            dragging: None,
-            settings: None,
-            store: None,
-            stored: None,
-        };
-        this.add(first, None, window, cx);
+impl EventEmitter<TabsEvent> for Tabs {}
 
-        let weak = cx.weak_entity();
-        window.on_window_should_close(cx, move |window, cx| {
-            weak.update(cx, |tabs, cx| tabs.may_close_window(window, cx)).unwrap_or(true)
-        });
-        // The folder and the running program change without any notification
-        cx.spawn_in(window, async move |this, cx| {
-            loop {
-                cx.background_executor().timer(Duration::from_secs(1)).await;
-                if this.update_in(cx, |tabs, window, cx| {
-                    tabs.refresh_labels(window, cx);
-                    tabs.save(window, cx);
-                }).is_err() {
-                    break;
-                }
-            }
-        })
-        .detach();
+impl Tabs {
+    /// In the background until `show` is called.
+    pub fn new(first: Opened, shared: Shared, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut this =
+            Self { tabs: Vec::new(), active: 0, next_id: 0, shared, front: false, area: Bounds::default(), dragging: None };
+        this.add(first, None, window, cx);
         this
     }
 
-    /// Keep the state in this file from now on.
-    pub fn save_to(&mut self, path: PathBuf) {
-        self.store = Some(path);
+    pub fn show(&mut self, focus: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.front = true;
+        self.tabs[self.active].bell = false;
+        if focus {
+            self.focus(window, cx);
+        }
     }
 
-    /// Open the rest of a saved state. The first pane of its first tab is
-    /// expected to be open already.
-    pub fn restore(&mut self, state: &State, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn is_remote(&self) -> bool {
+        self.shared.command.is_some()
+    }
+
+    /// How further terminals reach the computer, after the project was changed.
+    pub fn set_command(&mut self, command: Option<String>) {
+        self.shared.command = command;
+    }
+
+    /// Open a tab for this command only.
+    pub fn run_apart(&mut self, command: String, window: &mut Window, cx: &mut Context<Self>) {
         let grid = self.active().read(cx).grid();
-        for (index, saved) in state.tabs.iter().enumerate() {
+        self.leave(cx);
+        let shared = self.shared.with_command(Some(command));
+        if let Some(opened) = shared.open(None, grid, window, cx) {
+            self.add(opened, None, window, cx);
+        }
+    }
+
+    /// Programs keep running.
+    pub fn hide(&mut self, cx: &mut Context<Self>) {
+        self.front = false;
+        self.dragging = None;
+        self.leave(cx);
+    }
+
+    /// Something else is taking over the keyboard.
+    pub fn leave(&mut self, cx: &mut Context<Self>) {
+        self.active().update(cx, |view, cx| view.leave(cx));
+    }
+
+    /// Give the keyboard back to the terminal that had it.
+    pub fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus_pane(self.tabs[self.active].focused, window, cx);
+    }
+
+    /// Of the terminal in front.
+    pub fn label(&self) -> SharedString {
+        self.tabs[self.active].label.clone()
+    }
+
+    pub fn has_bell(&self) -> bool {
+        self.tabs.iter().any(|t| t.bell)
+    }
+
+    /// Programs that would be stopped.
+    pub fn running(&self, cx: &App) -> Vec<String> {
+        self.tabs.iter().flat_map(|t| t.running(cx)).collect()
+    }
+
+    /// Type a command for the user, so that the shell is still there afterwards.
+    /// Uses a terminal that waits in this folder, or a new one. `fresh` means
+    /// that the terminal in front was just opened for this.
+    pub fn run(&mut self, command: &str, folder: &Path, fresh: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !fresh {
+            let target = folder.canonicalize().ok();
+            let waiting = |tab: &Tab| {
+                let session = tab.view().read(cx).session();
+                session.running().is_none()
+                    && session.has_prompt()
+                    && session.working_directory().is_none_or(|d| d.canonicalize().ok() == target)
+            };
+            let index = if waiting(&self.tabs[self.active]) { Some(self.active) } else { self.tabs.iter().position(waiting) };
+            if let Some(index) = index {
+                self.select(index, window, cx);
+                // Ctrl+U first: something may be typed there already
+                self.active().read(cx).session().write(format!("\x15{command}\r").into_bytes());
+                return;
+            }
+            let grid = self.active().read(cx).grid();
+            self.leave(cx);
+            let Some(opened) = self.shared.open(Some(folder.into()), grid, window, cx) else { return };
+            self.add(opened, None, window, cx);
+        }
+        let view = self.active().downgrade();
+        let line = format!("{command}\r").into_bytes();
+        cx.spawn(async move |_, cx| {
+            // What is typed before the shell is ready would show up twice
+            for _ in 0..100 {
+                cx.background_executor().timer(Duration::from_millis(50)).await;
+                if view.read_with(cx, |view, _| view.session().has_prompt())? {
+                    break;
+                }
+            }
+            view.read_with(cx, |view, _| view.session().write(line))
+        })
+        .detach_and_log_err(cx);
+    }
+
+    /// Open the rest of the saved tabs. The first pane of the first one is
+    /// expected to be open already.
+    pub fn restore(&mut self, tabs: &[&SavedTab], active: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let grid = self.active().read(cx).grid();
+        for (index, saved) in tabs.iter().enumerate() {
             let mut panes = Vec::new();
             for (number, pane) in saved.panes.iter().enumerate() {
                 if index == 0 && number == 0 {
@@ -173,7 +301,7 @@ impl Tabs {
                     panes[0].view.update(cx, |view, cx| view.set_font_size(pane.font_size, cx));
                     continue;
                 }
-                match (self.open)(pane.directory(), grid) {
+                match self.shared.try_open(pane.directory(), grid) {
                     Ok(opened) => panes.push(self.pane(opened, Some(pane.font_size), window, cx)),
                     Err(error) => {
                         eprintln!("could not restore all terminals: {error:#}");
@@ -200,38 +328,35 @@ impl Tabs {
                 self.tabs.push(Tab { id, panes, tree, focused, label: SharedString::default(), bell: false });
             }
         }
-        self.select(state.active.min(self.tabs.len() - 1), window, cx);
+        self.select(active.min(self.tabs.len() - 1), window, cx);
     }
 
-    fn state(&self, window: &Window, cx: &App) -> State {
-        let tabs = self.tabs.iter().map(|tab| {
+    /// To be restored later, for this project.
+    pub fn save(&self, project: Option<&String>, cx: &App) -> Vec<SavedTab> {
+        let save = |(index, tab): (usize, &Tab)| {
             let position = |id: EntityId| tab.panes.iter().position(|p| p.view.entity_id() == id).unwrap_or(0);
             let panes = tab.panes.iter().map(|pane| {
                 let view = pane.view.read(cx);
                 SavedPane { directory: view.session().working_directory(), font_size: view.font_size() }
             });
-            SavedTab { tree: tab.tree.map(&position), panes: panes.collect(), focused: position(tab.focused) }
-        });
-        State { window: Some(SavedWindow::new(window, cx)), active: self.active, tabs: tabs.collect() }
-    }
-
-    /// Write the state if it changed.
-    fn save(&mut self, window: &Window, cx: &App) {
-        let Some(path) = &self.store else { return };
-        let state = self.state(window, cx);
-        if self.stored.as_ref() != Some(&state) {
-            if let Err(error) = state.save(path) {
-                eprintln!("could not save {}: {error:#}", path.display());
+            SavedTab {
+                tree: tab.tree.map(&position),
+                panes: panes.collect(),
+                focused: position(tab.focused),
+                project: project.cloned(),
+                front: index == self.active,
             }
-            self.stored = Some(state);
-        }
+        };
+        self.tabs.iter().enumerate().map(save).collect()
     }
 
-    /// Closing the window keeps its tabs for the next time.
-    fn close_window(&mut self, window: &mut Window, cx: &App) {
-        self.save(window, cx);
-        self.store = None;
-        window.remove_window();
+    #[cfg(test)]
+    pub fn set_shared(&mut self, shared: Shared) {
+        self.shared = shared;
+    }
+
+    pub fn active_index(&self) -> usize {
+        self.active
     }
 
     /// The terminal that has the keyboard.
@@ -253,8 +378,8 @@ impl Tabs {
         let events = cx.subscribe_in(&view, window, |tabs, view, event, window, cx| {
             let Some(index) = tabs.tab_of(view.entity_id()) else { return };
             match event {
-                TerminalEvent::TitleChanged => tabs.refresh_labels(window, cx),
-                TerminalEvent::Bell if index != tabs.active => {
+                TerminalEvent::TitleChanged => tabs.refresh_labels(cx),
+                TerminalEvent::Bell if index != tabs.active || !tabs.front => {
                     tabs.tabs[index].bell = true;
                     cx.notify();
                 }
@@ -285,13 +410,7 @@ impl Tabs {
             view.leave(cx);
             (view.session().working_directory(), view.font_size())
         });
-        match (self.open)(directory, grid) {
-            Ok(opened) => Some((opened, font_size)),
-            Err(error) => {
-                drop(window.prompt(PromptLevel::Critical, "Could not open a new terminal", Some(&format!("{error:#}")), &["OK"], cx));
-                None
-            }
-        }
+        self.shared.open(directory, grid, window, cx).map(|opened| (opened, font_size))
     }
 
     pub fn new_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -319,31 +438,19 @@ impl Tabs {
         self.focus_pane(id, window, cx);
     }
 
-    pub fn toggle_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.settings.is_some() {
-            return self.focus_pane(self.tabs[self.active].focused, window, cx);
-        }
-        self.active().update(cx, |view, cx| view.leave(cx));
-        let panel = cx.new(SettingsPanel::new);
-        panel.focus_handle(cx).focus(window, cx);
-        let closed = cx.subscribe_in(&panel, window, |tabs, _, _: &Closed, window, cx| {
-            tabs.focus_pane(tabs.tabs[tabs.active].focused, window, cx);
-        });
-        self.settings = Some((panel, closed));
-        cx.notify();
-    }
-
     /// Give the keyboard to a terminal in the active tab.
     fn focus_pane(&mut self, id: EntityId, window: &mut Window, cx: &mut Context<Self>) {
-        self.settings = None;
         self.tabs[self.active].focused = id;
         for pane in self.tabs.iter().flat_map(|t| &t.panes) {
             if pane.view.entity_id() != id {
                 pane.view.update(cx, |view, cx| view.leave(cx));
             }
         }
-        self.active().focus_handle(cx).focus(window, cx);
-        self.refresh_labels(window, cx);
+        if self.front {
+            self.active().focus_handle(cx).focus(window, cx);
+            cx.emit(TabsEvent::Focused);
+        }
+        self.refresh_labels(cx);
         cx.notify();
     }
 
@@ -356,7 +463,7 @@ impl Tabs {
 
     fn select(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(tab) = self.tabs.get_mut(index) else { return };
-        tab.bell = false;
+        tab.bell &= !self.front;
         let focused = tab.focused;
         self.active = index;
         self.dragging = None;
@@ -386,7 +493,7 @@ impl Tabs {
 
     fn remove(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         if self.tabs.len() == 1 {
-            return self.close_window(window, cx); // main() quits with the last window
+            return cx.emit(TabsEvent::Empty);
         }
         self.tabs.remove(index);
         let next = if index < self.active { self.active - 1 } else { self.active };
@@ -414,7 +521,7 @@ impl Tabs {
         if running.is_empty() {
             return self.remove(index, window, cx);
         }
-        self.ask("Close this tab?", &running, window, cx, move |tabs, window, cx| {
+        self.shared.ask("Close this tab?", &running, window, cx, move |tabs, window, cx| {
             // It may have moved or exited while the question was open
             if let Some(index) = tabs.position(id) {
                 tabs.remove(index, window, cx);
@@ -431,61 +538,23 @@ impl Tabs {
         let id = tab.focused;
         match self.active().read(cx).session().running() {
             None => self.remove_pane(id, window, cx),
-            Some(program) => self.ask("Close this pane?", &[program], window, cx, move |tabs, window, cx| {
+            Some(program) => self.shared.clone().ask("Close this pane?", &[program], window, cx, move |tabs, window, cx| {
                 tabs.remove_pane(id, window, cx);
             }),
         }
     }
 
-    /// False if the user has to be asked first; the window then closes from
-    /// the answer.
-    fn may_close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let running: Vec<_> = self.tabs.iter().flat_map(|t| t.running(cx)).collect();
-        if running.is_empty() {
-            self.save(window, cx);
-            return true;
-        }
-        self.ask("Close the window?", &running, window, cx, |tabs, window, cx| tabs.close_window(window, cx));
-        false
-    }
-
-    fn ask(
-        &mut self,
-        question: &str,
-        running: &[String],
-        window: &mut Window,
-        cx: &mut Context<Self>,
-        then: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
-    ) {
-        if std::mem::replace(&mut self.asking, true) {
-            return;
-        }
-        let detail = format!("Still running, and will be stopped: {}", running.join(", "));
-        let answer = window.prompt(PromptLevel::Warning, question, Some(&detail), &["Close", "Cancel"], cx);
-        cx.spawn_in(window, async move |this, cx| {
-            let close = answer.await == Ok(0);
-            this.update_in(cx, |tabs, window, cx| {
-                tabs.asking = false;
-                if close {
-                    then(tabs, window, cx);
-                }
-            })
-        })
-        .detach_and_log_err(cx);
-    }
-
-    fn refresh_labels(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// The folder and the running program change without any notification.
+    pub fn refresh_labels(&mut self, cx: &mut Context<Self>) {
         for tab in &mut self.tabs {
-            let label = tab.view().read(cx).label();
+            let mut label = tab.view().read(cx).label();
+            if self.shared.command.is_some() && let Some((_, program)) = label.split_once(" — ") {
+                label = program.into(); // the folder is one on this Mac
+            }
             if tab.label != label {
                 tab.label = label.into();
                 cx.notify();
             }
-        }
-        let title = &self.tabs[self.active].label;
-        if self.window_title != *title {
-            window.set_window_title(title);
-            self.window_title = title.clone();
         }
     }
 
@@ -682,77 +751,87 @@ impl Tabs {
     }
 }
 
+/// The keys work wherever the keyboard is in the window, so this belongs on its
+/// outermost element.
+pub fn on_actions(element: Div, tabs: &Entity<Tabs>, window: &Window) -> Div {
+    element
+        .on_action(window.listener_for(tabs, |tabs, _: &NewTab, window, cx| tabs.new_tab(window, cx)))
+        .on_action(window.listener_for(tabs, |tabs, _: &Close, window, cx| tabs.close_pane(window, cx)))
+        .on_action(window.listener_for(tabs, |tabs, _: &SplitRight, window, cx| tabs.split(Axis::Horizontal, window, cx)))
+        .on_action(window.listener_for(tabs, |tabs, _: &SplitDown, window, cx| tabs.split(Axis::Vertical, window, cx)))
+        .on_action(window.listener_for(tabs, |tabs, _: &FocusLeft, window, cx| tabs.focus_neighbor(Direction::Left, window, cx)))
+        .on_action(window.listener_for(tabs, |tabs, _: &FocusRight, window, cx| tabs.focus_neighbor(Direction::Right, window, cx)))
+        .on_action(window.listener_for(tabs, |tabs, _: &FocusUp, window, cx| tabs.focus_neighbor(Direction::Up, window, cx)))
+        .on_action(window.listener_for(tabs, |tabs, _: &FocusDown, window, cx| tabs.focus_neighbor(Direction::Down, window, cx)))
+        .on_action(window.listener_for(tabs, |tabs, _: &NextTab, window, cx| tabs.step(1, window, cx)))
+        .on_action(window.listener_for(tabs, |tabs, _: &PreviousTab, window, cx| tabs.step(-1, window, cx)))
+        .on_action(window.listener_for(tabs, |tabs, action: &SelectTab, window, cx| {
+            let index = if action.0 == LAST { tabs.tabs.len() - 1 } else { action.0 };
+            tabs.select(index, window, cx);
+        }))
+}
+
 impl Render for Tabs {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
-            .size_full()
+            .flex_1()
+            .min_w(px(0.))
+            .h_full()
             .flex()
             .flex_col()
-            .relative()
-            .on_action(cx.listener(|tabs, _: &OpenSettings, window, cx| tabs.toggle_settings(window, cx)))
-            .on_action(cx.listener(|tabs, _: &NewTab, window, cx| tabs.new_tab(window, cx)))
-            .on_action(cx.listener(|tabs, _: &Close, window, cx| tabs.close_pane(window, cx)))
-            .on_action(cx.listener(|tabs, _: &SplitRight, window, cx| tabs.split(Axis::Horizontal, window, cx)))
-            .on_action(cx.listener(|tabs, _: &SplitDown, window, cx| tabs.split(Axis::Vertical, window, cx)))
-            .on_action(cx.listener(|tabs, _: &FocusLeft, window, cx| tabs.focus_neighbor(Direction::Left, window, cx)))
-            .on_action(cx.listener(|tabs, _: &FocusRight, window, cx| tabs.focus_neighbor(Direction::Right, window, cx)))
-            .on_action(cx.listener(|tabs, _: &FocusUp, window, cx| tabs.focus_neighbor(Direction::Up, window, cx)))
-            .on_action(cx.listener(|tabs, _: &FocusDown, window, cx| tabs.focus_neighbor(Direction::Down, window, cx)))
-            .on_action(cx.listener(|tabs, _: &NextTab, window, cx| tabs.step(1, window, cx)))
-            .on_action(cx.listener(|tabs, _: &PreviousTab, window, cx| tabs.step(-1, window, cx)))
-            .on_action(cx.listener(|tabs, action: &SelectTab, window, cx| {
-                let index = if action.0 == LAST { tabs.tabs.len() - 1 } else { action.0 };
-                tabs.select(index, window, cx);
-            }))
-            .on_action(cx.listener(|tabs, _: &Quit, window, cx| {
-                if tabs.may_close_window(window, cx) {
-                    tabs.close_window(window, cx);
-                }
-            }))
             .when(self.tabs.len() > 1, |s| s.child(self.bar(cx)))
             .child(self.panes(cx))
-            .children(self.settings.as_ref().map(|(panel, _)| panel.clone()))
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use crate::workspace::Workspace;
     use core::prelude::v1::test; // gpui::* also exports a `test`
     use std::cell::RefCell;
-    use std::rc::Rc;
     use std::sync::{Arc, Mutex};
 
     /// What was typed into each terminal, in the order they were opened.
-    type Written = Rc<RefCell<Vec<Arc<Mutex<Vec<u8>>>>>>;
+    pub type Written = Rc<RefCell<Vec<Arc<Mutex<Vec<u8>>>>>>;
 
-    fn open(cx: &mut TestAppContext) -> (Entity<Tabs>, Written, &mut VisualTestContext) {
+    /// A window with one terminal.
+    pub fn open_window(cx: &mut TestAppContext) -> (Entity<Workspace>, Written, &mut VisualTestContext) {
         cx.update(|cx| {
-            crate::view::bind_keys(cx);
+            crate::terminal::view::bind_keys(cx);
             bind_keys(cx);
+            crate::workspace::bind_keys(cx);
         });
         let written = Written::default();
         let log = written.clone();
-        let start = move |_: Option<PathBuf>, grid| {
+        let start = move |command: Option<String>, _: Option<PathBuf>, grid| {
             let (session, events, bytes) = Session::capture(grid);
+            // As if it had been typed, so that tests can see it
+            bytes.lock().unwrap().extend(command.unwrap_or_default().into_bytes());
             log.borrow_mut().push(bytes);
             Ok((session, events))
         };
-        let first = start(None, GridSize { cols: 80, rows: 24 }).unwrap();
-        let (tabs, cx) = cx.add_window_view(|window, cx| Tabs::new(first, start, window, cx));
+        let first = start(None, None, GridSize { cols: 80, rows: 24 }).unwrap();
+        let (workspace, cx) = cx.add_window_view(|window, cx| Workspace::new(first, start, window, cx));
         cx.run_until_parked();
+        (workspace, written, cx)
+    }
+
+    fn open(cx: &mut TestAppContext) -> (Entity<Tabs>, Written, &mut VisualTestContext) {
+        let (workspace, written, cx) = open_window(cx);
+        let tabs = workspace.read_with(cx, |w, _| w.tabs().clone());
         (tabs, written, cx)
     }
 
-    fn typed(written: &Written, terminal: usize) -> String {
+    pub fn typed(written: &Written, terminal: usize) -> String {
         String::from_utf8(std::mem::take(&mut written.borrow()[terminal].lock().unwrap())).unwrap()
     }
 
-    fn state(tabs: &Entity<Tabs>, cx: &mut VisualTestContext) -> (usize, usize) {
+    pub fn state(tabs: &Entity<Tabs>, cx: &mut VisualTestContext) -> (usize, usize) {
         tabs.read_with(cx, |t, _| (t.active, t.tabs.len()))
     }
 
-    fn feed(tabs: &Entity<Tabs>, tab: usize, output: &str, cx: &mut VisualTestContext) {
+    pub fn feed(tabs: &Entity<Tabs>, tab: usize, output: &str, cx: &mut VisualTestContext) {
         tabs.read_with(cx, |t, cx| t.tabs[tab].view().read(cx).session().feed(output.as_bytes()));
         cx.run_until_parked();
     }
@@ -978,50 +1057,6 @@ mod tests {
             assert!(t.tabs[0].panes.len() < 12);
             assert!(t.tabs[0].panes.iter().all(|p| p.view.read(cx).grid().cols >= MIN_GRID.cols - 3));
         });
-    }
-
-    #[gpui::test]
-    fn tabs_and_panes_are_restored(cx: &mut TestAppContext) {
-        let path = std::env::temp_dir().join(format!("claudex-tabs-{}.json", std::process::id()));
-        let (tabs, _, cx) = open(cx);
-        tabs.update(cx, |t, _| t.save_to(path.clone()));
-        cx.simulate_keystrokes("cmd-d cmd-shift-d cmd-= cmd-alt-left cmd-t cmd-t cmd-d cmd-1");
-        tabs.update(cx, |t, _| t.tabs[0].tree.set_ratio(0, 0.3));
-        let before = tabs.update_in(cx, |t, window, cx| t.state(window, cx));
-        cx.simulate_keystrokes("cmd-q");
-        cx.run_until_parked();
-        assert!(cx.windows().is_empty());
-
-        let saved = State::load(&path).unwrap();
-        std::fs::remove_file(&path).unwrap();
-        assert_eq!(saved, before);
-        assert_eq!((saved.active, saved.tabs.len(), saved.tabs[0].panes.len(), saved.tabs[0].focused), (0, 3, 3, 0));
-
-        let (tabs, written, cx) = open(cx);
-        tabs.update_in(cx, |t, window, cx| t.restore(&saved, window, cx));
-        cx.run_until_parked();
-        assert_eq!(tabs.update_in(cx, |t, window, cx| t.state(window, cx)).tabs, saved.tabs);
-        assert_eq!(written.borrow().len(), 6);
-        // The keyboard is where it was, and restored panes close as usual
-        cx.simulate_keystrokes("enter cmd-alt-right enter cmd-w");
-        assert_eq!((typed(&written, 0), typed(&written, 1)), ("\r".into(), "\r".into()));
-        assert_eq!(tabs.read_with(cx, |t, _| t.tabs[0].panes.len()), 2);
-    }
-
-    #[gpui::test]
-    fn terminals_that_fail_to_open_are_left_out(cx: &mut TestAppContext) {
-        let (tabs, _, cx) = open(cx);
-        cx.simulate_keystrokes("cmd-d cmd-shift-d cmd-t");
-        let saved = tabs.update_in(cx, |t, window, cx| t.state(window, cx));
-        cx.simulate_keystrokes("cmd-q");
-        let (tabs, _, cx) = open(cx);
-        tabs.update_in(cx, |t, window, cx| {
-            t.open = Box::new(|_, _| anyhow::bail!("no more terminals"));
-            t.restore(&saved, window, cx);
-        });
-        cx.run_until_parked();
-        assert_eq!(state(&tabs, cx), (0, 1));
-        assert_eq!(tabs.read_with(cx, |t, _| t.tabs[0].tree.panes().len()), 1);
     }
 
     #[gpui::test]

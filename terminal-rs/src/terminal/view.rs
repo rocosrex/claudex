@@ -1,14 +1,15 @@
 //! The terminal view: drawing, keyboard, macOS input method and mouse.
 
-use crate::frame::Frame;
+use crate::terminal::frame::Frame;
 use crate::field::{Field, FieldEvent};
-use crate::links::{self, Link};
-use crate::search::{self, Match};
+use crate::terminal::links::{self, Link};
+use crate::terminal::search::{self, Match};
 use crate::settings::{self, FONT_SIZES, HISTORY, Settings};
-use crate::transcript::{self, State as Transcript};
-use crate::session::{GridSize, Session};
+use crate::terminal::transcript::{self, State as Transcript};
+use crate::terminal::session::{GridSize, Session};
 use crate::palette::hsla as color;
-use crate::{hangul, keys, mouse, palette};
+use crate::terminal::{keys, mouse};
+use crate::{hangul, palette};
 use alacritty_terminal::event::{Event, WindowSize};
 use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Column, Point as GridPoint, Side};
@@ -386,7 +387,7 @@ impl TerminalView {
             let field = self.last_query.take().unwrap_or_else(|| cx.new(Field::new));
             let events = cx.subscribe_in(&field, window, |view, _, event, window, cx| match event {
                 FieldEvent::Changed => view.search_changed(cx),
-                FieldEvent::Older => view.step(true, cx),
+                FieldEvent::Entered | FieldEvent::Older => view.step(true, cx),
                 FieldEvent::Newer => view.step(false, cx),
                 FieldEvent::Closed => view.close_search(window, cx),
             });
