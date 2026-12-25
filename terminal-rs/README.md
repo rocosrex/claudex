@@ -1,8 +1,13 @@
-# Claudex Terminal (Rust prototype)
+# Claudex in Rust
 
-A native macOS terminal built with [GPUI](https://crates.io/crates/gpui) and
-[alacritty_terminal](https://crates.io/crates/alacritty_terminal). No web view.
-It is independent of the Electron app in the parent folder.
+Claudex rebuilt as a native macOS app with [GPUI](https://crates.io/crates/gpui)
+and [alacritty_terminal](https://crates.io/crates/alacritty_terminal). No web
+view. It is independent of the Electron app in the parent folder, and for now
+still called "Claudex Terminal".
+
+The window (`workspace.rs`) goes from project to project. Each is a space of
+its own; so far it holds the project's terminals (`terminal/`). Todos, notes
+and the rest will go beside them.
 
 ```bash
 ./bundle.sh                            # build "target/Claudex Terminal.app"
@@ -18,6 +23,44 @@ Render to a PNG without touching the screen (needs `--features snapshot`):
 cargo run --features snapshot -- -e claude --snapshot out.png --delay 8000 --type "안녕" --preedit "한"
 ```
 
+## Projects
+
+The sidebar lists the projects of the Claudex app (`projects.rs`, `sidebar.rs`).
+A click puts the project on the screen with its own tabs, or opens a terminal in
+its folder; "Claude" also runs Claude Code there. "General" is for terminals
+that belong to no project. ⌘P finds a project, ⌘B hides the sidebar.
+Drag its edge to change the width; a double click there resets it.
+
+The buttons at the top of the sidebar hide the terminals (⇧⌘B), which makes the
+window as narrow as the sidebar, and keep the window above those of other apps
+(`mac.rs`). Hidden programs keep running and do not notice. Going to a project
+shows the terminals again.
+
+Programs keep running while another project is on the screen. A small dot marks
+projects with terminals, a larger coloured one those where the bell rang.
+Closing the last tab of a project goes back to the previous one.
+
+The + next to "PROJECTS" (⌘N) adds projects (`project_panel.rs`):
+
+- On This Mac: choose one or more folders, or drop them on the sidebar. If a
+  folder is not a project itself, the projects inside of it are found, up to
+  four levels down (`scan.rs`), and can be added together.
+- SSH: pick a name from `~/.ssh/config` or enter a host, look through the
+  folders there and check one or more (`ssh.rs`). Every terminal of such a
+  project connects by itself, starts in its folder and runs the start command.
+  Passwords are asked for in the terminal and never kept. If the connection
+  fails, the terminal stays and Return tries again. SSH terminals are not
+  connected to again when the app starts.
+
+"Edit" on a project changes or removes it; files are never touched. This works
+for projects added here. Those of the Claudex app are changed there.
+
+The database of the Claudex app is only read. A copy is taken to `claudex.db`
+next to the state below whenever this window comes to the front and something
+changed; `--projects FILE` reads another database. Projects added here are in
+`projects.db` beside it, with the same columns. Projects whose folder is gone
+are shown but cannot be opened.
+
 ## Tabs and panes
 
 | Keys | Action |
@@ -30,14 +73,14 @@ cargo run --features snapshot -- -e claude --snapshot out.png --delay 8000 --typ
 | ⌘1–⌘8, ⌘9 | Go to that tab, the last tab |
 
 The bar appears with the second tab. A title shows the folder and the program
-running there (`tabs.rs`, `process.rs`); a dot means that a background tab rang
-the bell. Drag a tab to move it. Drag the line between panes to resize them (`tree.rs`). Closing a
+running there (`terminal/tabs.rs`, `terminal/process.rs`); a dot means that a background tab rang
+the bell. Drag a tab to move it. Drag the line between panes to resize them (`terminal/tree.rs`). Closing a
 pane, a tab or the window asks first if a program is still running.
 
 ## Links
 
 Hold ⌘ to see the link under the mouse and where it leads, and click to open
-it. Only web and mail addresses are opened (`links.rs`).
+it. Only web and mail addresses are opened (`terminal/links.rs`).
 
 ## Settings
 
@@ -57,26 +100,26 @@ opens again (`state.rs`); programs are not restarted. The state is kept in
 
 ⌘F searches the output and its history. Return, ↑ or ⌘⇧G goes to the older
 match; ⇧Return, ↓ or ⌘G to the newer one; Esc closes. Case is ignored, and
-decomposed file names are found too (`search.rs`, `field.rs`).
+decomposed file names are found too (`terminal/search.rs`, `field.rs`).
 Full-screen programs such as vim keep their history to themselves, so there
 only the visible screen can be searched. In Claude Code, ⌘F opens its
 transcript and has it written to the terminal, so the whole conversation is
-searched; Esc returns to the prompt (`transcript.rs`).
+searched; Esc returns to the prompt (`terminal/transcript.rs`).
 
 ## Hangul
 
 - Every syllable owns exactly two columns and is shaped on its own, so nothing
-  after it drifts (`frame.rs`).
+  after it drifts (`terminal/frame.rs`).
 - Decomposed text (NFD, e.g. macOS file names) is composed for display, copy
   and paste (`hangul.rs`).
 - Text being composed is drawn underlined at the caret and reaches the program
-  only once macOS commits it (`view.rs`, `EntityInputHandler`).
-- Ctrl shortcuts work with the Korean input source active (`keys.rs`).
-- A UTF-8 locale is set when the app is opened from Finder (`session.rs`).
+  only once macOS commits it (`terminal/view.rs`, `EntityInputHandler`).
+- Ctrl shortcuts work with the Korean input source active (`terminal/keys.rs`).
+- A UTF-8 locale is set when the app is opened from Finder (`terminal/session.rs`).
 
 
 ## Not done yet
 
-Cursor blinking, SSH.
+Cursor blinking.
 While composing in the middle of a line, the character under the caret is
 covered until the syllable is committed.

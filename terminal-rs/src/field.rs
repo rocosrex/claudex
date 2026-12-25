@@ -1,7 +1,7 @@
-//! A one-line text field with input method support, used by the search bar.
+//! A one-line text field with input method support, used for searching.
 //! The caret is always at the end.
 
-use crate::view::{Copy, Paste, SelectAll};
+use crate::terminal::view::{Copy, Paste, SelectAll};
 use crate::{hangul, palette};
 use gpui::prelude::FluentBuilder;
 use gpui::*;
@@ -9,8 +9,10 @@ use std::ops::Range;
 
 pub enum FieldEvent {
     Changed,
-    /// Return or arrow keys: towards older or newer output
+    Entered,
+    /// Up, and towards older output
     Older,
+    /// Down
     Newer,
     Closed,
 }
@@ -48,6 +50,18 @@ impl Field {
         cx.notify();
     }
 
+    pub fn clear(&mut self, cx: &mut Context<Self>) {
+        self.text.clear();
+        self.preedit.clear();
+        self.selected = false;
+        cx.notify();
+    }
+
+    pub fn set_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.clear(cx);
+        self.text = hangul::compose(text).into_owned();
+    }
+
     pub fn commit(&mut self) {
         self.text.push_str(&std::mem::take(&mut self.preedit));
     }
@@ -68,9 +82,12 @@ impl Field {
     fn on_key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         let key = &event.keystroke;
         match key.key.as_str() {
+            // Up to whoever has several fields
+            "tab" if !key.modifiers.control => return,
             "escape" => cx.emit(FieldEvent::Closed),
             "enter" if key.modifiers.shift => cx.emit(FieldEvent::Newer),
-            "enter" | "up" => cx.emit(FieldEvent::Older),
+            "enter" => cx.emit(FieldEvent::Entered),
+            "up" => cx.emit(FieldEvent::Older),
             "down" => cx.emit(FieldEvent::Newer),
             "backspace" => {
                 if std::mem::take(&mut self.selected) || key.modifiers.platform || key.modifiers.alt {

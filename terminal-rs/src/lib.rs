@@ -1,18 +1,16 @@
-//! Native terminal prototype for Claudex: alacritty_terminal + GPUI.
+//! Claudex in Rust. A window (`workspace`) goes from project to project; each
+//! has its own terminals (`terminal`).
 pub mod field;
-pub mod frame;
 pub mod hangul;
-pub mod keys;
-pub mod links;
-pub mod mouse;
+pub mod mac;
 pub mod palette;
-pub mod process;
-pub mod search;
-pub mod session;
+pub mod project_panel;
+pub mod projects;
+pub mod scan;
 pub mod settings;
 pub mod settings_panel;
+pub mod sidebar;
+pub mod ssh;
 pub mod state;
-pub mod tabs;
-pub mod transcript;
-pub mod tree;
-pub mod view;
+pub mod terminal;
+pub mod workspace;
