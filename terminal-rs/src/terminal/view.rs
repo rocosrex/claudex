@@ -229,6 +229,15 @@ impl TerminalView {
         self.font_size
     }
 
+    /// What runs here, in its own words if it has set a title. None at a prompt.
+    pub fn program(&self) -> Option<String> {
+        let session = &self.session;
+        // A title outlives the program that set it, so check that it is still there
+        let front = session.foreground();
+        let title = self.title.as_ref().filter(|(pid, _)| *pid == front).map(|(_, title)| title.clone());
+        if session.has_process() { session.running().map(|name| title.unwrap_or(name)) } else { title }
+    }
+
     /// "folder", or "folder — what is running there".
     pub fn label(&self) -> String {
         let session = &self.session;
@@ -239,11 +248,7 @@ impl TerminalView {
             let name = dir.file_name().map(|n| n.to_string_lossy().into_owned());
             hangul::compose(&name.unwrap_or_else(|| "/".into())).into_owned()
         });
-        // A title outlives the program that set it, so check that it is still there
-        let front = session.foreground();
-        let title = self.title.as_ref().filter(|(pid, _)| *pid == front).map(|(_, title)| title.clone());
-        let program = if session.has_process() { session.running().map(|name| title.unwrap_or(name)) } else { title };
-        match (folder, program) {
+        match (folder, self.program()) {
             (Some(folder), Some(program)) => format!("{folder} — {program}"),
             (Some(text), None) | (None, Some(text)) => text,
             (None, None) => "Claudex Terminal".into(),

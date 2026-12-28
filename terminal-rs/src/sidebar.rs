@@ -3,7 +3,7 @@
 use crate::field::{Field, FieldEvent};
 use crate::file_tree::{FileTree, TreeEvent};
 use crate::files::Root;
-use crate::{hangul, palette};
+use crate::{hangul, mac, palette};
 use crate::projects::{Place, Project};
 use gpui::prelude::FluentBuilder;
 use gpui::*;
@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 /// Terminals that belong to no project
-const GENERAL: &str = "General";
+pub const GENERAL: &str = "General";
 
 pub enum SidebarEvent {
     /// Go to the project with this id, or to "General"
@@ -101,6 +101,16 @@ pub struct OpenSpace {
     pub label: SharedString,
     /// Something there wants attention
     pub bell: bool,
+    pub notice: Option<Bubble>,
+}
+
+/// Claude has said something there.
+#[derive(Clone, Copy)]
+pub struct Bubble {
+    /// And waits for an answer
+    pub asks: bool,
+    /// Off now and then, to blink
+    pub lit: bool,
 }
 
 enum Item<'a> {
@@ -266,7 +276,7 @@ impl Sidebar {
         (self.open, self.buttons) = (open, buttons);
     }
 
-    fn header(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+    fn header(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement + use<> {
         let theme = palette::theme();
         let Buttons { collapsed, can_collapse, on_top } = self.buttons;
         let button = |id: &'static str, icon: &[u8], on: bool, hint: &'static str| {
@@ -291,14 +301,12 @@ impl Sidebar {
             (_, true) => "Hide Terminals (⇧⌘B)",
             _ => "Exit full screen to hide the terminals",
         };
-        div()
+        let title = mac::title_area(div())
             .flex_none()
-            .pt(px(8.))
             .pl(px(12.))
             .pr(px(8.))
             .flex()
             .items_center()
-            .gap(px(2.))
             // Has room for its shadow on all sides
             .child(img(self.logo.clone()).flex_none().size(px(36.)).m(px(-4.)))
             .child(
@@ -311,7 +319,16 @@ impl Sidebar {
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(theme.bar_strong))
                     .child("Claudex"),
-            )
+            );
+        let buttons = div()
+            .flex_none()
+            .h(mac::TITLE_BAR)
+            .pr(px(8.))
+            .flex()
+            .items_center()
+            .gap(px(2.))
+            // Under the buttons of the window
+            .child(mac::title_area(div()).flex_1().min_w(mac::buttons_width(window)).h_full())
             .child(
                 button("toggle-terminals", PANES, false, panes)
                     .when(!collapsed && !can_collapse, |s| s.opacity(0.4))
@@ -320,7 +337,8 @@ impl Sidebar {
             .child(
                 button("on-top", if on_top { PINNED } else { PIN }, on_top, if on_top { "Always on Top: On" } else { "Always on Top: Off" })
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(SidebarEvent::ToggleOnTop))),
-            )
+            );
+        div().flex_none().child(buttons).child(title)
     }
 
     pub fn project(&self, id: &str) -> Option<&Project> {
@@ -373,6 +391,7 @@ impl Sidebar {
         let space = self.space(item.id());
         let active = self.open.last().is_some_and(|s| s.project.as_ref() == item.id());
         let usable = self.can_open(item);
+        let notice = space.and_then(|s| s.notice);
         let (name, color, note) = match item {
             Item::General => (GENERAL.to_string(), None, ""),
             Item::Gone(space) => (space.label.to_string(), None, "Not in list"),
@@ -511,10 +530,21 @@ impl Sidebar {
                 Some(color) => div().flex_none().size(px(8.)).rounded_full().bg(rgb(color)),
                 None => div().flex_none().size(px(8.)).rounded_full().border_1().border_color(rgb(theme.bar_text)),
             })
-            .child(div().flex_1().min_w(px(0.)).truncate().child(name))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .truncate()
+                    .when_some(notice, |s, notice| s.text_color(rgb(theme.accent)).font_weight(FontWeight::SEMIBOLD).when(!notice.lit, |s| s.opacity(0.4)))
+                    .child(name),
+            )
+            .when_some(notice, |s, notice| {
+                let (selector, bubble) = if notice.asks { ("asks", "❓") } else { ("finished", "💬") };
+                s.child(div().debug_selector(move || format!("{selector}-{index}")).flex_none().text_size(px(11.)).child(bubble))
+            })
             .when(!note.is_empty(), |s| s.child(div().flex_none().text_size(px(10.)).child(note)))
             // Has terminals; brighter and larger if a program there rang the bell
-            .when_some(space, |s, space| {
+            .when_some(space.filter(|_| notice.is_none()), |s, space| {
                 let dot = div().flex_none().rounded_full();
                 s.child(if space.bell {
                     dot.debug_selector(move || format!("bell-{index}")).size(px(7.)).bg(rgb(theme.accent))
@@ -570,7 +600,7 @@ impl Render for Sidebar {
             .text_size(px(13.))
             .text_color(rgb(theme.bar_text))
             .cursor(CursorStyle::Arrow)
-            .child(self.header(cx))
+            .child(self.header(window, cx))
             .child(
                 div()
                     .debug_selector(|| "project-search".into())

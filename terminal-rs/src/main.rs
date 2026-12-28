@@ -1,3 +1,4 @@
+use claudex_terminal::{mac, notices};
 use claudex_terminal::projects::Projects;
 use claudex_terminal::terminal::session::{GridSize, Session};
 use claudex_terminal::settings::{self, Settings};
@@ -117,6 +118,7 @@ fn main() -> anyhow::Result<()> {
     let store = args.state.clone().or_else(|| if specific { None } else { State::default_path() });
     let saved = store.as_deref().and_then(State::load);
     let cwd = args.cwd.clone().or_else(|| saved.as_ref()?.tabs.first()?.panes[0].directory());
+    let messages = notices::listen().inspect_err(|error| eprintln!("no notifications: {error:#}")).ok();
     let first = Session::spawn(args.command.clone(), cwd, GridSize { cols: 100, rows: 30 })?;
 
     gpui_platform::application().run(move |cx: &mut App| {
@@ -175,8 +177,7 @@ fn main() -> anyhow::Result<()> {
 
         let mut options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(1080.), px(640.)), cx))),
-            titlebar: Some(TitlebarOptions { title: Some("Claudex Terminal".into()), ..Default::default() }),
-            ..Default::default()
+            ..mac::without_title_bar()
         };
         if let Some(window) = saved.as_ref().and_then(|s| s.window.as_ref()) {
             window.apply(&mut options, cx);
@@ -192,6 +193,9 @@ fn main() -> anyhow::Result<()> {
                 }
                 if let Some(path) = store {
                     workspace.save_to(path);
+                }
+                if let Some(messages) = messages {
+                    workspace.listen(messages, window, cx);
                 }
                 workspace
             })

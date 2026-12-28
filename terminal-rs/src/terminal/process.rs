@@ -98,6 +98,40 @@ impl Process {
     }
 }
 
+/// Where a process was started.
+pub struct Origin {
+    /// Its terminal
+    pub device: u32,
+    /// Of the program there
+    pub arguments: Vec<String>,
+}
+
+/// The nearest terminal of a process or of those it comes from: what Claude
+/// Code starts has none itself.
+pub fn origin(mut pid: i32) -> Option<Origin> {
+    for _ in 0..32 {
+        // SAFETY: PROC_PIDTBSDINFO fills in a proc_bsdinfo.
+        let info: libc::proc_bsdinfo = unsafe { info(pid, libc::PROC_PIDTBSDINFO) }?;
+        if info.e_tdev != 0 && info.e_tdev != u32::MAX {
+            return Some(Origin { device: info.e_tdev, arguments: arguments(pid).unwrap_or_default() });
+        }
+        pid = i32::try_from(info.pbi_ppid).ok().filter(|p| *p > 1)?;
+    }
+    None
+}
+
+/// Of the terminal that this file controls, as in `Origin`.
+pub fn device(controller: &File) -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    // SAFETY: returns a string that is valid until the next call, or null. Only
+    // called on the main thread, and copied at once.
+    let name = unsafe {
+        let name = libc::ptsname(controller.as_raw_fd());
+        (!name.is_null()).then(|| CStr::from_ptr(name).to_str().ok().map(String::from)).flatten()
+    }?;
+    Some(std::fs::metadata(name).ok()?.rdev() as u32)
+}
+
 fn arguments(pid: i32) -> Option<Vec<String>> {
     let mut name = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
     let mut bytes = vec![0u8; 1 << 20]; // the most that macOS allows

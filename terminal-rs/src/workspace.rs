@@ -1,26 +1,32 @@
 //! The window. It goes from project to project, each a space of its own with
 //! its terminals; "General" is for everything else.
 
-use crate::{mac, palette};
+use crate::{hangul, mac, palette};
+use crate::notices::{Event, Message, Notice, Notices, TICK as BLINK};
 use crate::project_panel::{PanelEvent, ProjectPanel};
 use crate::projects::{Project, Projects};
 use crate::settings_panel::{Closed, SettingsPanel};
-use crate::sidebar::{Buttons, OpenSpace, Sidebar, SidebarEvent};
+use crate::sidebar::{Bubble, GENERAL, Buttons, OpenSpace, Sidebar, SidebarEvent};
 use crate::state::{SavedTab, SavedWindow, State, sidebar_width};
 use crate::terminal::process::{self, Process};
 use crate::terminal::session::GridSize;
 use crate::terminal::tabs::{Opened, Shared, Tabs, TabsEvent, on_actions};
 use crate::terminal::view::Quit;
+use futures::StreamExt;
+use futures::channel::mpsc::UnboundedReceiver;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-const MIN_SIDEBAR: Pixels = px(140.);
+/// The buttons of the window and ours fit beside each other
+const MIN_SIDEBAR: Pixels = px(150.);
 /// Left for the terminals, however wide the sidebar is
 const MIN_TERMINALS: Pixels = px(300.);
 /// Easier to grab than the line that is drawn
 const HANDLE: Pixels = px(8.);
+/// More are only counted
+const CARDS: usize = 4;
 
 actions!(workspace, [OpenSettings, ToggleSidebar, FindProject, ToggleTerminals, ToggleOnTop, NewProject, ToggleFiles]);
 
@@ -91,9 +97,12 @@ pub struct Workspace {
     on_top: bool,
     /// Has the keyboard when no terminal can
     focus: FocusHandle,
-    _bounds: Subscription,
+    _window: [Subscription; 2],
     panel: Option<Panel>,
     window_title: SharedString,
+    notices: Notices,
+    /// They are being animated
+    ticking: bool,
     /// When the last terminal ended and was replaced
     replaced: Option<Instant>,
     /// The user has agreed to quit
@@ -121,9 +130,14 @@ impl Workspace {
             terminals: Terminals::Shown,
             on_top: false,
             focus: cx.focus_handle(),
-            _bounds: cx.observe_window_bounds(window, |this, window, cx| this.settle(window, cx)),
+            _window: [
+                cx.observe_window_bounds(window, |this, window, cx| this.settle(window, cx)),
+                cx.observe_window_activation(window, |this, window, cx| this.see(window, cx)),
+            ],
             panel: None,
             window_title: SharedString::default(),
+            notices: Notices::default(),
+            ticking: false,
             replaced: None,
             closing: false,
             store: None,
@@ -182,6 +196,7 @@ impl Workspace {
         });
         let changes = cx.observe_in(&tabs, window, |this, _, window, cx| {
             this.refresh_title(window, cx);
+            this.see(window, cx);
             cx.notify();
         });
         self.spaces.insert(0, Space { project, tabs, _events: [events, changes] });
@@ -199,7 +214,176 @@ impl Workspace {
         self.spaces.push(space);
         self.panel = None;
         self.refresh_title(window, cx);
+        self.see(window, cx);
         cx.notify();
+    }
+
+    /// Show what Claude Code tells about itself.
+    pub fn listen(&mut self, mut messages: UnboundedReceiver<Message>, window: &mut Window, cx: &mut Context<Self>) {
+        cx.spawn_in(window, async move |this, cx| {
+            while let Some(message) = messages.next().await {
+                let result = this.update_in(cx, |this, window, cx| {
+                    let from = this.spaces.iter().flat_map(|s| s.tabs.read(cx).views()).find(|v| v.read(cx).session().device() == Some(message.device)).map(|v| v.entity_id());
+                    // None for terminals in other apps that were started here
+                    if let Some(terminal) = from {
+                        this.tell(terminal, message.event, window, cx);
+                    }
+                });
+                if result.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn tell(&mut self, terminal: EntityId, event: Event, window: &mut Window, cx: &mut Context<Self>) {
+        let (asks, text) = match event {
+            Event::Asks(text) => (true, text),
+            Event::Finished(text) => (false, text),
+            Event::Works => {
+                self.mark(terminal, false, cx);
+                self.notices.remove(terminal);
+                return self.notices_changed(cx);
+            }
+        };
+        self.mark(terminal, true, cx);
+        self.notices.add(terminal, asks, text);
+        self.notices_changed(cx);
+        self.see(window, cx);
+        self.tick(window, cx);
+    }
+
+    fn mark(&self, terminal: EntityId, on: bool, cx: &mut Context<Self>) {
+        if let Some(space) = self.space_of(terminal, cx) {
+            self.spaces[space].tabs.update(cx, |tabs, cx| tabs.mark(terminal, on, cx));
+        }
+    }
+
+    fn space_of(&self, terminal: EntityId, cx: &App) -> Option<usize> {
+        self.spaces.iter().position(|s| s.tabs.read(cx).has(terminal))
+    }
+
+    /// Drop the notices about what is on the screen, or closed.
+    fn see(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let before = self.notices.len();
+        let (spaces, watched) = (&self.spaces, window.is_window_active());
+        self.notices.retain(|terminal| spaces.iter().map(|s| s.tabs.read(cx)).any(|t| t.has(terminal) && !(watched && t.shows(terminal))));
+        if self.notices.len() != before {
+            self.notices_changed(cx);
+        }
+    }
+
+    fn notices_changed(&self, cx: &mut Context<Self>) {
+        mac::set_badge(self.notices.len());
+        cx.notify();
+    }
+
+    /// Let them blink and go, as long as there are any.
+    fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.notices.is_empty() || std::mem::replace(&mut self.ticking, true) {
+            return;
+        }
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor().timer(BLINK).await;
+                let go_on = this.update_in(cx, |this, window, cx| {
+                    if this.notices.tick(window.is_window_active()) {
+                        cx.notify();
+                    }
+                    this.ticking = !this.notices.is_empty();
+                    this.ticking
+                });
+                if !go_on.unwrap_or(false) {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn go_to(&mut self, terminal: EntityId, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(space) = self.space_of(terminal, cx) else { return };
+        self.go(space, window, cx);
+        self.show_terminals(window, cx);
+        self.tabs().clone().update(cx, |tabs, cx| tabs.reveal(terminal, window, cx));
+    }
+
+    fn card(&self, index: usize, notice: &Notice, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let theme = palette::theme();
+        let terminal = notice.terminal;
+        let project = self.space_of(terminal, cx).and_then(|s| self.spaces[s].project.as_deref());
+        let name = match project {
+            Some(id) => self.project(id, cx).map_or("Project".into(), |p| format!("{} {}", p.icon, p.name).trim().to_string()),
+            None => GENERAL.into(),
+        };
+        let (bubble, what) = if notice.asks { ("❓", "Claude is waiting for you") } else { ("💬", "Claude is done") };
+        div()
+            .id(("notice", terminal))
+            .debug_selector(move || format!("notice-{index}"))
+            .flex()
+            .flex_col()
+            .gap(px(3.))
+            .px(px(12.))
+            .py(px(9.))
+            .rounded(px(9.))
+            .bg(rgb(theme.bar))
+            .border_1()
+            .border_color(rgb(if notice.asks { theme.accent } else { theme.line }))
+            .shadow_lg()
+            .occlude()
+            .cursor(CursorStyle::PointingHand)
+            .hover(|s| s.bg(rgb(theme.bar_hover)))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(div().flex_none().child(bubble))
+                    .child(div().flex_1().min_w(px(0.)).truncate().font_weight(FontWeight::SEMIBOLD).text_color(rgb(theme.bar_strong)).child(name))
+                    .child(
+                        div()
+                            .id(("close-notice", terminal))
+                            .debug_selector(move || format!("close-notice-{index}"))
+                            .flex_none()
+                            .px(px(5.))
+                            .rounded(px(4.))
+                            .hover(|s| s.bg(rgb(theme.line)))
+                            .child("×")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation(); // not also a click on the card
+                                this.notices.close_card(terminal);
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(div().text_size(px(11.)).child(what))
+            .when(!notice.text.is_empty(), |s| s.child(div().line_clamp(2).text_ellipsis().text_color(rgb(theme.bar_strong)).child(notice.text.clone())))
+            .on_click(cx.listener(move |this, _, window, cx| this.go_to(terminal, window, cx)))
+    }
+
+    /// At the top right, the newest first.
+    fn cards(&self, cx: &Context<Self>) -> Option<impl IntoElement + use<>> {
+        let shown: Vec<_> = self.notices.iter().rev().filter(|n| n.has_card()).collect();
+        let more = shown.len().saturating_sub(CARDS);
+        let theme = palette::theme();
+        (!shown.is_empty()).then(|| {
+            div()
+                .absolute()
+                .top(mac::TITLE_BAR + px(8.))
+                .right(px(10.))
+                .w(px(290.))
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .text_size(px(12.))
+                .text_color(rgb(theme.bar_text))
+                .children(shown.iter().take(CARDS).enumerate().map(|(index, notice)| self.card(index, notice, cx)))
+                .when(more > 0, |s| {
+                    let pill = div().debug_selector(|| "more-notices".into()).px(px(10.)).py(px(2.)).rounded_full().bg(rgb(theme.bar)).border_1().border_color(rgb(theme.line));
+                    s.child(div().flex().justify_end().child(pill.child(format!("+{more} more"))))
+                })
+        })
     }
 
     /// Its last terminal was closed.
@@ -209,6 +393,7 @@ impl Workspace {
             return self.replace(window, cx);
         }
         self.spaces.remove(index);
+        self.see(window, cx);
         let last = self.spaces.len() - 1;
         if index > last {
             self.go_on(last, window, cx);
@@ -506,6 +691,7 @@ impl Workspace {
                 self.terminals = Terminals::Shown;
                 let focus = self.panel.is_none();
                 self.tabs().clone().update(cx, |tabs, cx| tabs.show(focus, window, cx));
+                self.see(window, cx);
             }
             _ => return,
         }
@@ -619,6 +805,41 @@ impl Workspace {
             window.set_window_title(&title);
             self.window_title = title;
         }
+    }
+
+    /// In place of a title bar, above the terminals: the project, where its
+    /// terminal is and what runs there.
+    fn status(&self, beside_sidebar: bool, window: &Window, cx: &App) -> impl IntoElement + use<> {
+        let theme = palette::theme();
+        let terminal = self.tabs().read(cx).active().read(cx);
+        let project = self.spaces.last().and_then(|s| self.project(s.project.as_deref()?, cx));
+        let place = match project.as_ref().and_then(Project::remote) {
+            Some(remote) => Some([remote.destination(), remote.path.clone()].join(" ").trim().to_string()),
+            None => terminal.session().working_directory().map(|folder| short(&folder)),
+        };
+        let (name, color) = match project {
+            Some(project) => (format!("{} {}", project.icon, project.name).trim().to_string(), Some(project.color)),
+            None if self.projects.is_some() => (GENERAL.into(), None),
+            None => ("Claudex Terminal".into(), None),
+        };
+        mac::title_area(div())
+            .debug_selector(|| "status".into())
+            .flex_none()
+            .h(mac::TITLE_BAR)
+            .pl(if beside_sidebar { px(12.) } else { mac::buttons_width(window) + px(12.) })
+            .pr(px(12.))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .border_b_1()
+            .border_color(rgb(theme.bar))
+            .text_size(px(12.))
+            .text_color(rgb(theme.bar_text))
+            .cursor(CursorStyle::Arrow)
+            .children(color.map(|color| div().flex_none().size(px(8.)).rounded_full().bg(rgb(color))))
+            .child(div().max_w(relative(0.5)).truncate().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(theme.foreground)).child(name))
+            .child(div().flex_1().min_w(px(0.)).truncate().opacity(0.6).children(place))
+            .children(terminal.program().map(|program| div().max_w(relative(0.5)).truncate().opacity(0.8).child(program)))
     }
 
     /// Keep the state in this file from now on.
@@ -773,6 +994,15 @@ impl Workspace {
     }
 }
 
+/// As the user would write it.
+fn short(folder: &Path) -> String {
+    let folder = match std::env::home_dir().and_then(|home| folder.strip_prefix(home).ok().map(|rest| Path::new("~").join(rest))) {
+        Some(folder) => folder.to_string_lossy().trim_end_matches('/').to_string(),
+        None => folder.to_string_lossy().into_owned(),
+    };
+    hangul::compose(&folder).into_owned()
+}
+
 fn list(processes: &[Process]) -> String {
     const MOST: usize = 10;
     let mut lines = process::describe(processes);
@@ -824,9 +1054,14 @@ impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let sidebar = self.projects.as_ref().filter(|_| self.sidebar_shown).map(|p| p.sidebar.clone());
         if let Some(sidebar) = &sidebar {
+            // A question is more important than what is newer
+            let bubble = |tabs: &Tabs| {
+                let notices = self.notices.iter().filter(|n| tabs.has(n.terminal));
+                notices.max_by_key(|n| n.asks).map(|n| Bubble { asks: n.asks, lit: n.is_lit() })
+            };
             let open = self.spaces.iter().map(|space| {
                 let tabs = space.tabs.read(cx);
-                OpenSpace { project: space.project.clone(), label: tabs.label(), bell: tabs.has_bell() }
+                OpenSpace { project: space.project.clone(), label: tabs.label(), bell: tabs.has_bell(), notice: bubble(tabs) }
             });
             let open = open.collect();
             let buttons = Buttons {
@@ -837,6 +1072,7 @@ impl Render for Workspace {
             sidebar.update(cx, |sidebar, _| sidebar.set_open(open, buttons));
         }
         let shown = self.terminals == Terminals::Shown;
+        let beside_sidebar = sidebar.is_some();
         let width = match self.terminals {
             Terminals::Hidden(_) => window.viewport_size().width,
             Terminals::Shown => Self::fitting(self.sidebar_width, window),
@@ -870,12 +1106,18 @@ impl Render for Workspace {
                     .min_w(px(0.))
                     .h_full()
                     .flex()
+                    .flex_col()
                     .bg(rgb(palette::theme().background))
-                    .when(shown, |s| s.child(self.tabs().clone())),
+                    .when(shown, |s| {
+                        s.child(self.status(beside_sidebar, window, cx)).child(div().flex_1().min_h(px(0.)).flex().child(self.tabs().clone()))
+                    }),
             )
             .children(handle)
             .children(drag_area)
-            .children(self.panel.as_ref().map(Panel::view))
+            // The window can still be moved
+            .children(self.panel.as_ref().map(|panel| div().absolute().top(mac::TITLE_BAR).bottom_0().left_0().right_0().child(panel.view())))
+            // Without the terminals there is no room; the sidebar has the bubbles
+            .children(if shown { self.cards(cx) } else { None })
     }
 }
 
@@ -1172,6 +1414,152 @@ mod tests {
         click("project-2", cx);
         assert!(cx.debug_bounds("bell-2").is_none());
         std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    fn tell(workspace: &Entity<Workspace>, terminal: EntityId, event: Event, cx: &mut VisualTestContext) {
+        workspace.update_in(cx, |w, window, cx| w.tell(terminal, event, window, cx));
+        cx.run_until_parked();
+    }
+
+    fn active(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> EntityId {
+        workspace.read_with(cx, |w, cx| w.tabs().read(cx).active().entity_id())
+    }
+
+    fn pass(ticks: u32, cx: &mut VisualTestContext) {
+        for _ in 0..ticks {
+            cx.executor().advance_clock(BLINK);
+            cx.run_until_parked();
+        }
+    }
+
+    #[gpui::test]
+    fn a_notice_leads_to_its_terminal(cx: &mut TestAppContext) {
+        let (workspace, written, cx) = open_window(cx);
+        cx.update(|window, _| window.activate_window());
+        let directory = with_projects(&workspace, "notice", cx);
+        click("project-2", cx); // 1
+        cx.simulate_keystrokes("cmd-d"); // 2
+        let right = active(&workspace, cx);
+        cx.simulate_keystrokes("cmd-alt-left cmd-t"); // 3
+        let front = active(&workspace, cx);
+
+        // Not for what is on the screen
+        tell(&workspace, front, Event::Asks("?".into()), cx);
+        assert!(cx.debug_bounds("notice-0").is_none() && cx.debug_bounds("asks-2").is_none());
+
+        click("general", cx);
+        tell(&workspace, right, Event::Asks("Tea or coffee?".into()), cx);
+        assert!(cx.debug_bounds("notice-0").is_some() && cx.debug_bounds("asks-2").is_some());
+        // The list leads to the project; the notice stays until its tab is seen
+        click("project-2", cx);
+        assert_eq!(active(&workspace, cx), front);
+        assert!(cx.debug_bounds("asks-2").is_some());
+        click("general", cx);
+        click("notice-0", cx);
+        assert_eq!(active(&workspace, cx), right);
+        assert!(cx.debug_bounds("notice-0").is_none() && cx.debug_bounds("asks-2").is_none());
+        cx.simulate_keystrokes("enter");
+        assert_eq!(typed(&written, 2), "\r", "it has the keyboard");
+        assert!(nothing_typed(&written));
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[gpui::test]
+    fn notices_pile_up_and_go(cx: &mut TestAppContext) {
+        let (workspace, _, cx) = open_window(cx);
+        cx.update(|window, _| window.activate_window());
+        let directory = with_projects(&workspace, "pile", cx);
+        let mut terminals = Vec::new();
+        for _ in 0..6 {
+            terminals.push(active(&workspace, cx));
+            cx.simulate_keystrokes("cmd-t");
+        }
+        click("project-0", cx);
+        for terminal in &terminals {
+            tell(&workspace, *terminal, Event::Finished("done".into()), cx);
+        }
+        let notices = |cx: &mut VisualTestContext| workspace.read_with(cx, |w, _| w.notices.iter().map(|n| (n.terminal, n.has_card())).collect::<Vec<_>>());
+        assert!(cx.debug_bounds("notice-3").is_some() && cx.debug_bounds("notice-4").is_none() && cx.debug_bounds("more-notices").is_some());
+        let tops = ["notice-0", "notice-1"].map(|n| cx.debug_bounds(n).unwrap().top());
+        assert!(tops[0] < tops[1]);
+
+        // Only the card goes, and the project stays marked
+        click("close-notice-0", cx);
+        assert_eq!(spaces(&workspace, cx).last(), Some(&id("한글 앱")));
+        assert_eq!(notices(cx)[5], (terminals[5], false));
+        // It goes on working
+        tell(&workspace, terminals[4], Event::Works, cx);
+        assert_eq!(notices(cx).len(), 5);
+        tell(&workspace, terminals[0], Event::Asks("?".into()), cx);
+        pass(20, cx);
+        assert_eq!(notices(cx).iter().filter(|n| n.1).collect::<Vec<_>>(), [&(terminals[0], true)], "a question stays");
+
+        // Closed terminals have nothing to say
+        workspace.update_in(cx, |w, window, cx| {
+            let general = w.position(None).unwrap();
+            let id = w.spaces[general].tabs.entity_id();
+            w.remove(id, window, cx);
+        });
+        cx.run_until_parked();
+        assert!(notices(cx).is_empty() && cx.debug_bounds("notice-0").is_none());
+        pass(1, cx);
+        assert!(!workspace.read_with(cx, |w, _| w.ticking));
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[gpui::test]
+    fn a_notice_waits_for_the_window(cx: &mut TestAppContext) {
+        let (workspace, _, cx) = open_window(cx);
+        cx.update(|window, _| window.activate_window());
+        let terminal = active(&workspace, cx);
+        cx.deactivate_window();
+        tell(&workspace, terminal, Event::Finished("done".into()), cx);
+        pass(40, cx);
+        assert!(cx.debug_bounds("notice-0").is_some());
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("notice-0").is_none());
+    }
+
+    #[gpui::test]
+    fn notifications_are_turned_on_in_the_settings(cx: &mut TestAppContext) {
+        let (workspace, _, cx) = open_window(cx);
+        let path = std::env::temp_dir().join(format!("claudex-notify-{}.json", std::process::id()));
+        std::fs::write(&path, "{\"model\": \"opus\"}").unwrap();
+        cx.simulate_keystrokes("cmd-,");
+        workspace.update(cx, |w, cx| {
+            let Some(Panel::Settings(panel, _)) = &w.panel else { panic!() };
+            panel.update(cx, |panel, _| panel.set_claude(path.clone()));
+        });
+        click("notify-on", cx);
+        assert!(crate::claude_hooks::is_on(&path).unwrap());
+        click("notify-off", cx);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\n  \"model\": \"opus\"\n}");
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_file(path.with_extension("json.claudex-backup")).unwrap();
+    }
+
+    #[gpui::test]
+    fn the_status_takes_the_place_of_a_title_bar(cx: &mut TestAppContext) {
+        let (workspace, _, cx) = open_window(cx);
+        let top = |cx: &mut VisualTestContext| (cx.debug_bounds("status").unwrap(), cx.debug_bounds("sidebar"));
+        let (status, _) = top(cx);
+        assert_eq!((status.origin, status.size.height), (Point::default(), mac::TITLE_BAR));
+        let directory = with_projects(&workspace, "status", cx);
+        let (status, sidebar) = top(cx);
+        assert_eq!((status.left(), status.top()), (sidebar.unwrap().right(), px(0.)));
+        // The buttons of the window are over the narrowest sidebar, beside ours
+        workspace.update(cx, |w, cx| {
+            w.sidebar_width = MIN_SIDEBAR;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("toggle-terminals").unwrap().left() >= px(78.) && cx.debug_bounds("on-top").unwrap().right() <= MIN_SIDEBAR);
+        cx.simulate_keystrokes("cmd-,");
+        assert!(cx.debug_bounds("settings").unwrap().top() >= mac::TITLE_BAR);
+        std::fs::remove_dir_all(directory).unwrap();
+        let home = std::env::home_dir().unwrap();
+        assert_eq!([short(&home), short(&home.join("a/b")), short(Path::new("/tmp"))], ["~", "~/a/b", "/tmp"]);
     }
 
     #[gpui::test]

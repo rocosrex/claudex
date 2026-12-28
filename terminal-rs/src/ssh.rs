@@ -92,7 +92,7 @@ impl Remote {
         options
     }
 
-    fn destination(&self) -> String {
+    pub fn destination(&self) -> String {
         if self.user.is_empty() { self.host.clone() } else { format!("{}@{}", self.user, self.host) }
     }
 

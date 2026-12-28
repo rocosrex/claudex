@@ -6,9 +6,6 @@ use gpui::{App, Bounds, Pixels, Window, WindowBounds, WindowOptions, point, px, 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-/// Only for full screen, where it cannot be measured
-const TITLE_BAR: Pixels = px(32.);
-
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct State {
     #[serde(default)]
@@ -80,16 +77,10 @@ impl SavedWindow {
             WindowBounds::Maximized(b) => (Mode::Maximized, b),
             WindowBounds::Fullscreen(b) => (Mode::Fullscreen, b),
         };
-        // Windows are measured with the title bar but opened without it, so
-        // each restart would add its height
-        let height = match mode {
-            Mode::Fullscreen => b.size.height - TITLE_BAR,
-            _ => window.viewport_size().height,
-        };
         Self {
             display: window.display(cx).and_then(|d| d.uuid().ok()).map(|id| id.to_string()),
             mode,
-            bounds: [b.origin.x, b.origin.y, b.size.width, height].map(Pixels::as_f32),
+            bounds: [b.origin.x, b.origin.y, b.size.width, b.size.height].map(Pixels::as_f32),
         }
     }
 

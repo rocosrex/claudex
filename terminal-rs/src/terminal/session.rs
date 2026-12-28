@@ -8,6 +8,7 @@ use alacritty_terminal::term::{Config, Osc52, Term};
 use alacritty_terminal::tty::{self, Shell};
 use alacritty_terminal::vte::ansi::Processor;
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
+use crate::notices;
 use crate::terminal::process;
 use crate::settings::HISTORY;
 use std::cell::{Cell, RefCell};
@@ -181,6 +182,14 @@ impl Session {
         }
     }
 
+    /// Tells this terminal from all others on the Mac.
+    pub fn device(&self) -> Option<u32> {
+        match &self.peer {
+            Peer::Pty(pty) => process::device(&pty.file),
+            Peer::Capture(_) => None,
+        }
+    }
+
     /// Close the terminal, but keep showing it. Its programs are told, and
     /// most of them end.
     pub fn hang_up(&self) {
@@ -207,6 +216,7 @@ fn environment() -> HashMap<String, String> {
         ("COLORTERM".into(), "truecolor".into()),
         ("TERM_PROGRAM".into(), "claudex-terminal".into()),
         ("TERM_PROGRAM_VERSION".into(), env!("CARGO_PKG_VERSION").into()),
+        (notices::VARIABLE.into(), notices::socket()),
     ]);
     // Apps opened from Finder get no locale. Without a UTF-8 one, zsh treats
     // each Hangul syllable as three unknown bytes and line editing breaks.
