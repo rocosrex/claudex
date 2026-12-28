@@ -10,7 +10,7 @@ use alacritty_terminal::vte::ansi::Processor;
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use crate::terminal::process;
 use crate::settings::HISTORY;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::fs::File;
 use std::path::PathBuf;
@@ -64,6 +64,7 @@ struct Pty {
 pub struct Session {
     pub term: Arc<FairMutex<Term<Proxy>>>,
     peer: Peer,
+    hung_up: Cell<bool>,
 }
 
 fn config(history: usize) -> Config {
@@ -98,14 +99,14 @@ impl Session {
         let event_loop = EventLoop::new(term.clone(), proxy, pty, true, false)?;
         let tx = event_loop.channel();
         event_loop.spawn();
-        Ok((Self { term, peer: Peer::Pty(Pty { tx, file, child, command: is_command, directory: RefCell::new(directory) }) }, rx))
+        Ok((Self { term, peer: Peer::Pty(Pty { tx, file, child, command: is_command, directory: RefCell::new(directory) }), hung_up: Cell::default() }, rx))
     }
 
     pub fn capture(size: GridSize) -> (Self, UnboundedReceiver<Event>, Arc<Mutex<Vec<u8>>>) {
         let (tx, rx) = unbounded();
         let written = Arc::new(Mutex::new(Vec::new()));
         let term = Arc::new(FairMutex::new(Term::new(config(HISTORY[0]), &size, Proxy(tx))));
-        (Self { term, peer: Peer::Capture(written.clone()) }, rx, written)
+        (Self { term, peer: Peer::Capture(written.clone()), hung_up: Cell::default() }, rx, written)
     }
 
     /// Program output, for sessions without a process.
@@ -171,13 +172,32 @@ impl Session {
         let shell = front == pty.child || parent == Some(pty.child);
         (pty.command || !shell).then_some(name)
     }
+
+    /// The process that all others in here come from.
+    pub fn root(&self) -> Option<i32> {
+        match &self.peer {
+            Peer::Pty(pty) => Some(pty.child),
+            Peer::Capture(_) => None,
+        }
+    }
+
+    /// Close the terminal, but keep showing it. Its programs are told, and
+    /// most of them end.
+    pub fn hang_up(&self) {
+        self.hung_up.set(true);
+        if let Peer::Pty(pty) = &self.peer {
+            let _ = pty.tx.send(Msg::Shutdown);
+        }
+    }
+
+    pub fn is_hung_up(&self) -> bool {
+        self.hung_up.get()
+    }
 }
 
 impl Drop for Session {
     fn drop(&mut self) {
-        if let Peer::Pty(pty) = &self.peer {
-            let _ = pty.tx.send(Msg::Shutdown);
-        }
+        self.hang_up();
     }
 }
 

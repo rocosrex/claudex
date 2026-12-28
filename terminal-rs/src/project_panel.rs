@@ -1,5 +1,7 @@
-//! Adding projects, from folders on this Mac or over SSH, and changing them.
+//! Adding projects, from folders on this Mac, over SSH or newly created, and
+//! changing them.
 
+use crate::create::{Kind, Places, Plan, today};
 use crate::field::{Field, FieldEvent};
 use crate::palette;
 use crate::projects::{Place, Project};
@@ -32,6 +34,14 @@ struct Row {
     known: bool,
 }
 
+/// Where the projects to add come from.
+#[derive(Clone, Copy, PartialEq)]
+enum Source {
+    Folders,
+    Ssh,
+    Create,
+}
+
 /// Text fields, in the order of the Tab key.
 #[derive(Clone, Copy, PartialEq)]
 enum Input {
@@ -42,15 +52,29 @@ enum Input {
     Path,
     Startup,
     Name,
+    Year,
+    Client,
+    Folder,
 }
-const INPUTS: [Input; 7] = [Input::Host, Input::User, Input::Port, Input::Key, Input::Path, Input::Startup, Input::Name];
+const INPUTS: [Input; 10] = [
+    Input::Host,
+    Input::User,
+    Input::Port,
+    Input::Key,
+    Input::Path,
+    Input::Startup,
+    Input::Name,
+    Input::Year,
+    Input::Client,
+    Input::Folder,
+];
 
 pub struct ProjectPanel {
     focus: FocusHandle,
     /// The one being changed; None while adding
     editing: Option<Project>,
     known: Vec<Project>,
-    ssh: bool,
+    source: Source,
 
     rows: Vec<Row>,
     /// Folders being looked through
@@ -65,6 +89,15 @@ pub struct ProjectPanel {
     asked: usize,
     /// Paths chosen there
     chosen: BTreeSet<String>,
+
+    /// None if this Mac has no place for new projects
+    places: Option<Places>,
+    kind: Kind,
+    data: bool,
+    git: bool,
+    creating: bool,
+    /// Is there, but could not be added to the list
+    created: Option<PathBuf>,
 
     fields: Vec<Entity<Field>>,
     /// The name that was filled in; it changes along until the user types one
@@ -158,7 +191,7 @@ impl ProjectPanel {
             .collect();
         let mut panel = Self {
             focus: cx.focus_handle(),
-            ssh: false,
+            source: Source::Folders,
             rows: Vec::new(),
             scanning: 0,
             incomplete: false,
@@ -167,6 +200,12 @@ impl ProjectPanel {
             connecting: false,
             asked: 0,
             chosen: BTreeSet::new(),
+            places: Places::here(),
+            kind: Kind::Internal,
+            data: false,
+            git: true,
+            creating: false,
+            created: None,
             fields,
             suggested: String::new(),
             // The next one in turn
@@ -178,12 +217,13 @@ impl ProjectPanel {
             known,
             editing: None,
         };
+        panel.set(Input::Year, &today()[..4], cx);
         if let Some(project) = editing {
             panel.set(Input::Name, &project.name, cx);
             match &project.place {
                 Place::Folder(path) | Place::Missing(path) => panel.set(Input::Path, &path.to_string_lossy(), cx),
                 Place::Ssh(remote) => {
-                    panel.ssh = true;
+                    panel.source = Source::Ssh;
                     panel.set(Input::Host, &remote.host, cx);
                     panel.set(Input::User, &remote.user, cx);
                     panel.set(Input::Port, &if matches!(remote.port, 0 | 22) { String::new() } else { remote.port.to_string() }, cx);
@@ -196,6 +236,12 @@ impl ProjectPanel {
             panel.editing = Some(project);
         }
         panel
+    }
+
+    #[cfg(test)]
+    pub fn set_places(&mut self, places: Option<Places>, cx: &mut Context<Self>) {
+        self.places = places;
+        cx.notify();
     }
 
     fn field(&self, input: Input) -> &Entity<Field> {
@@ -232,7 +278,7 @@ impl ProjectPanel {
             }
             FieldEvent::Changed if input == Input::Path => self.suggest(cx),
             FieldEvent::Changed => cx.notify(),
-            FieldEvent::Entered if self.ssh && !matches!(input, Input::Name | Input::Startup) => self.connect(cx),
+            FieldEvent::Entered if self.source == Source::Ssh && !matches!(input, Input::Name | Input::Startup) => self.connect(cx),
             FieldEvent::Entered => self.submit(cx),
             FieldEvent::Closed => cx.emit(PanelEvent::Closed),
             FieldEvent::Older | FieldEvent::Newer => {}
@@ -242,7 +288,13 @@ impl ProjectPanel {
     /// Fields that are on the screen.
     fn inputs(&self, cx: &App) -> Vec<Input> {
         let named = self.editing.is_some() || self.targets(cx).len() == 1;
-        INPUTS.into_iter().filter(|i| if *i == Input::Name { named } else { self.ssh }).collect()
+        let shown = |input: &Input| match input {
+            Input::Name => named && self.source != Source::Create,
+            Input::Year | Input::Client => self.source == Source::Create && self.kind == Kind::Client,
+            Input::Folder => self.source == Source::Create,
+            _ => self.source == Source::Ssh,
+        };
+        INPUTS.into_iter().filter(shown).collect()
     }
 
     fn step(&mut self, by: isize, window: &mut Window, cx: &mut Context<Self>) {
@@ -282,7 +334,7 @@ impl ProjectPanel {
 
     /// List the projects in these folders.
     pub fn look_into(&mut self, folders: Vec<PathBuf>, cx: &mut Context<Self>) {
-        self.ssh = false;
+        self.source = Source::Folders;
         self.problem = None;
         for folder in folders.into_iter().filter(|f| f.is_dir()) {
             self.scanning += 1;
@@ -398,7 +450,11 @@ impl ProjectPanel {
             place,
             own: true,
         };
-        if !self.ssh {
+        if self.source == Source::Create {
+            let path = self.places.as_ref().and_then(|places| self.plan(cx).path(places).ok());
+            return path.map(|path| project(name_of(&path.to_string_lossy()), "📁", Place::Folder(path))).into_iter().collect();
+        }
+        if self.source == Source::Folders {
             let rows = self.rows.iter().filter(|r| r.checked);
             return rows.map(|r| project(name_of(&r.found.path.to_string_lossy()), r.found.icon, Place::Folder(r.found.path.clone()))).collect();
         }
@@ -430,7 +486,7 @@ impl ProjectPanel {
     }
 
     fn submit(&mut self, cx: &mut Context<Self>) {
-        if self.ssh && let Err(problem) = self.check_host(cx) {
+        if self.source == Source::Ssh && let Err(problem) = self.check_host(cx) {
             return self.fail(problem.into(), cx);
         }
         let name = self.text(Input::Name, cx);
@@ -448,11 +504,14 @@ impl ProjectPanel {
             let changed = Project { name, icon, color: self.color, status: self.status.clone(), place, ..project.clone() };
             return cx.emit(PanelEvent::Update(changed));
         }
+        if self.source == Source::Create && let Err(problem) = self.plan(cx).folder_name() {
+            return self.fail(problem.to_string(), cx);
+        }
         let mut targets = self.targets(cx);
         match &mut targets[..] {
             [] => return,
             [only] => {
-                if !name.is_empty() {
+                if !name.is_empty() && self.source != Source::Create {
                     only.name = name;
                 }
                 if let Some(icon) = &self.icon {
@@ -469,11 +528,53 @@ impl ProjectPanel {
         if let Some(twice) = targets.iter().find(|t| self.known.iter().any(|k| k.is_same_place(t))) {
             return self.fail(format!("{} is among the projects already.", twice.name), cx);
         }
-        cx.emit(PanelEvent::Add(targets));
+        match (&targets[..], &self.places) {
+            ([Project { place: Place::Folder(path), .. }], Some(places)) if self.source == Source::Create && self.created.as_ref() != Some(path) => {
+                let (plan, places) = (self.plan(cx), places.clone());
+                self.create(plan, places, targets, cx);
+            }
+            _ => cx.emit(PanelEvent::Add(targets)),
+        }
+    }
+
+    fn plan(&self, cx: &App) -> Plan {
+        Plan {
+            kind: self.kind,
+            year: self.text(Input::Year, cx),
+            client: self.text(Input::Client, cx),
+            name: self.text(Input::Folder, cx),
+            data: self.data,
+            git: self.git,
+        }
+    }
+
+    /// Create the folder, then add its project.
+    fn create(&mut self, plan: Plan, places: Places, targets: Vec<Project>, cx: &mut Context<Self>) {
+        if self.creating {
+            return;
+        }
+        (self.creating, self.problem) = (true, None);
+        let task = cx.background_executor().spawn(async move { plan.create(&places) });
+        cx.spawn(async move |this, cx| {
+            let answer = task.await;
+            this.update(cx, |panel, cx| {
+                panel.creating = false;
+                match answer {
+                    Ok(path) => {
+                        panel.created = Some(path);
+                        cx.emit(PanelEvent::Add(targets));
+                        cx.notify();
+                    }
+                    Err(error) => panel.fail(format!("{error:#}"), cx),
+                }
+            })
+        })
+        .detach_and_log_err(cx);
+        cx.notify();
     }
 
     fn input(&self, input: Input, hint: &'static str, window: &Window, cx: &Context<Self>) -> Div {
-        const NAMES: [&str; 7] = ["host", "user", "port", "key", "path", "startup", "name"];
+        const NAMES: [&str; 10] = ["host", "user", "port", "key", "path", "startup", "name", "year", "client", "folder"];
         let theme = palette::theme();
         let field = self.field(input);
         let focused = field.focus_handle(cx).is_focused(window);
@@ -667,6 +768,60 @@ impl ProjectPanel {
             .child(labelled("At start").child(self.input(Input::Startup, "command for each new terminal, optional", window, cx)))
     }
 
+    fn new_folder(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+        let kinds = [(Kind::Client, "kind-client", "Client"), (Kind::Internal, "kind-internal", "Internal"), (Kind::Study, "kind-study", "Study")];
+        let kinds = kinds.map(|(kind, id, text)| {
+            button(id, self.kind == kind).debug_selector(|| id.into()).child(text).on_click(cx.listener(move |panel, _, window, cx| {
+                // One repository is at the top of the project; what is only tried out needs none
+                (panel.kind, panel.git, panel.problem) = (kind, kind == Kind::Internal, None);
+                let first = if kind == Kind::Client { Input::Client } else { Input::Folder };
+                panel.field(first).focus_handle(cx).focus(window, cx);
+                cx.notify();
+            }))
+        });
+        let client = self.kind == Kind::Client;
+        let option = |id: &'static str, checked: bool, text: &'static str| {
+            div().id(id).debug_selector(|| id.into()).flex().items_center().gap(px(6.)).child(checkbox(checked)).child(text)
+        };
+        let hint = match &self.places {
+            _ if self.creating => "Creating…".to_string(),
+            Some(places) => match self.plan(cx).path(places) {
+                Ok(path) if client => format!("Creates {}, with _biz and _data on the external disk.", path.display()),
+                Ok(path) => format!("Creates {}", path.display()),
+                Err(problem) => problem.to_string(),
+            },
+            None => String::new(),
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(labelled("Kind").children(kinds))
+            .when(client, |s| {
+                s.child(
+                    labelled("Client")
+                        .child(self.input(Input::Client, "KRRI", window, cx))
+                        .child(div().pl(px(6.)).child("Year"))
+                        .child(div().flex_none().w(px(80.)).flex().child(self.input(Input::Year, "2026", window, cx))),
+                )
+            })
+            .child(labelled("Project").child(self.input(Input::Folder, "name of the folder", window, cx)))
+            .when(!client, |s| {
+                s.child(
+                    labelled("Options")
+                        .child(option("option-git", self.git, "Git repository").on_click(cx.listener(|panel, _, _, cx| {
+                            panel.git ^= true;
+                            cx.notify();
+                        })))
+                        .child(option("option-data", self.data, "_data on the external disk").pl(px(10.)).on_click(cx.listener(|panel, _, _, cx| {
+                            panel.data ^= true;
+                            cx.notify();
+                        }))),
+                )
+            })
+            .child(div().debug_selector(|| "create-hint".into()).pl(px(82.)).text_size(px(11.)).child(hint))
+    }
+
     fn details(&self, suited: &str, window: &Window, cx: &mut Context<Self>) -> Div {
         let theme = palette::theme();
         let colors = COLORS.iter().map(|&color| {
@@ -708,7 +863,8 @@ impl ProjectPanel {
             .flex()
             .flex_col()
             .gap(px(8.))
-            .child(labelled("Name").child(self.input(Input::Name, "Project name", window, cx)))
+            // A new folder is named above
+            .when(self.source != Source::Create, |s| s.child(labelled("Name").child(self.input(Input::Name, "Project name", window, cx))))
             .child(labelled("Color").child(div().flex().gap(px(6.)).children(colors)))
             .child(labelled("Icon").items_start().child(div().flex_1().flex().flex_wrap().gap(px(2.)).children(icons)))
     }
@@ -719,20 +875,26 @@ impl Render for ProjectPanel {
         let theme = palette::theme();
         let targets = self.targets(cx);
         let editing = self.editing.clone();
-        let tab = |id: &'static str, text: &'static str, ssh: bool, cx: &mut Context<Self>| {
-            button(id, self.ssh == ssh).debug_selector(|| id.into()).child(text).on_click(cx.listener(move |panel, _, window, cx| {
-                (panel.ssh, panel.problem) = (ssh, None);
-                let focus = if ssh { panel.field(Input::Host).focus_handle(cx) } else { panel.focus.clone() };
+        let tab = |id: &'static str, text: &'static str, source: Source, cx: &mut Context<Self>| {
+            button(id, self.source == source).debug_selector(|| id.into()).child(text).on_click(cx.listener(move |panel, _, window, cx| {
+                (panel.source, panel.problem) = (source, None);
+                let focus = match source {
+                    Source::Folders => panel.focus.clone(),
+                    Source::Ssh => panel.field(Input::Host).focus_handle(cx),
+                    Source::Create if panel.kind == Kind::Client => panel.field(Input::Client).focus_handle(cx),
+                    Source::Create => panel.field(Input::Folder).focus_handle(cx),
+                };
                 focus.focus(window, cx);
                 panel.suggest(cx);
             }))
         };
         let (title, action) = match (&editing, targets.len()) {
             (Some(_), _) => ("Edit Project", "Save".to_string()),
+            (None, _) if self.source == Source::Create => ("New Project", "Create Project".into()),
             (None, 0 | 1) => ("New Project", "Add Project".into()),
             (None, count) => ("New Project", format!("Add {count} Projects")),
         };
-        let ready = editing.is_some() || !targets.is_empty();
+        let ready = !self.creating && (editing.is_some() || !targets.is_empty());
         let status = editing.is_some().then(|| {
             let choices = STATUS.iter().map(|(status, text)| {
                 button(*status, self.status == *status).debug_selector(|| format!("status-{status}")).child(*text).on_click(cx.listener(|panel, _, _, cx| {
@@ -743,11 +905,14 @@ impl Render for ProjectPanel {
             labelled("Status").children(choices.collect::<Vec<_>>())
         });
         let source = match &editing {
-            Some(_) if !self.ssh => labelled("Folder")
+            Some(_) if self.source != Source::Ssh => labelled("Folder")
                 .child(self.input(Input::Path, "", window, cx))
                 .child(button("choose-folder", false).child("Choose…").on_click(cx.listener(|panel, _, _, cx| panel.choose_folders(cx)))),
-            _ if self.ssh => self.computer(window, cx),
-            _ => self.folders(cx),
+            _ => match self.source {
+                Source::Folders => self.folders(cx),
+                Source::Ssh => self.computer(window, cx),
+                Source::Create => self.new_folder(window, cx),
+            },
         };
         let details = match &targets[..] {
             _ if editing.is_some() => Some(self.details("", window, cx)),
@@ -781,7 +946,11 @@ impl Render for ProjectPanel {
                     .items_center()
                     .gap(px(6.))
                     .child(div().flex_1().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(theme.bar_strong)).child(title))
-                    .when(editing.is_none(), |s| s.child(tab("tab-folder", "On This Mac", false, cx)).child(tab("tab-ssh", "SSH", true, cx))),
+                    .when(editing.is_none(), |s| {
+                        s.child(tab("tab-folder", "On This Mac", Source::Folders, cx))
+                            .child(tab("tab-ssh", "SSH", Source::Ssh, cx))
+                            .when(self.places.is_some(), |s| s.child(tab("tab-create", "Create", Source::Create, cx)))
+                    }),
             )
             .child(source)
             .children(details)
@@ -828,6 +997,8 @@ impl Render for ProjectPanel {
                     "enter" => panel.submit(cx),
                     "tab" => panel.step(if key.modifiers.shift { -1 } else { 1 }, window, cx),
                     _ if key.modifiers.platform => return,
+                    // The system passes text on to the field only if nobody took the key
+                    _ if key.key_char.is_some() && !key.modifiers.control && panel.fields.iter().any(|f| f.focus_handle(cx).is_focused(window)) => return,
                     _ => {}
                 }
                 cx.stop_propagation();

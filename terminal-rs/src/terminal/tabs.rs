@@ -103,10 +103,11 @@ impl Shared {
         }
     }
 
-    /// Ask before programs are stopped.
+    /// Ask before programs are stopped. `button` does it.
     pub fn ask<T: 'static>(
         &self,
         question: &str,
+        button: &str,
         running: &[String],
         window: &mut Window,
         cx: &mut Context<T>,
@@ -116,8 +117,11 @@ impl Shared {
             return;
         }
         let asking = self.asking.clone();
-        let detail = format!("Still running, and will be stopped: {}", running.join(", "));
-        let answer = window.prompt(PromptLevel::Warning, question, Some(&detail), &["Close", "Cancel"], cx);
+        let detail = match running {
+            [] => "Its tabs are opened again next time.".to_string(),
+            running => format!("Still running, and will be stopped: {}", running.join(", ")),
+        };
+        let answer = window.prompt(PromptLevel::Warning, question, Some(&detail), &[button, "Cancel"], cx);
         cx.spawn_in(window, async move |this, cx| {
             let close = answer.await == Ok(0);
             asking.set(false);
@@ -248,6 +252,10 @@ impl Tabs {
     /// Programs that would be stopped.
     pub fn running(&self, cx: &App) -> Vec<String> {
         self.tabs.iter().flat_map(|t| t.running(cx)).collect()
+    }
+
+    pub fn views(&self) -> impl Iterator<Item = &Entity<TerminalView>> {
+        self.tabs.iter().flat_map(|t| t.panes.iter().map(|p| &p.view))
     }
 
     /// Type a command for the user, so that the shell is still there afterwards.
@@ -521,7 +529,7 @@ impl Tabs {
         if running.is_empty() {
             return self.remove(index, window, cx);
         }
-        self.shared.ask("Close this tab?", &running, window, cx, move |tabs, window, cx| {
+        self.shared.ask("Close this tab?", "Close", &running, window, cx, move |tabs, window, cx| {
             // It may have moved or exited while the question was open
             if let Some(index) = tabs.position(id) {
                 tabs.remove(index, window, cx);
@@ -538,7 +546,7 @@ impl Tabs {
         let id = tab.focused;
         match self.active().read(cx).session().running() {
             None => self.remove_pane(id, window, cx),
-            Some(program) => self.shared.clone().ask("Close this pane?", &[program], window, cx, move |tabs, window, cx| {
+            Some(program) => self.shared.clone().ask("Close this pane?", "Close", &[program], window, cx, move |tabs, window, cx| {
                 tabs.remove_pane(id, window, cx);
             }),
         }

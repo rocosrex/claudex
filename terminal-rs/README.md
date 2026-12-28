@@ -38,7 +38,10 @@ shows the terminals again.
 
 Programs keep running while another project is on the screen. A small dot marks
 projects with terminals, a larger coloured one those where the bell rang.
-Closing the last tab of a project goes back to the previous one.
+Closing the last tab of a project goes back to the previous one, and after the
+very last one "General" gets a new terminal. Only ⌘Q and closing the window quit
+the app, and both ask first. Quitting closes the terminals; programs that go on
+regardless (`nohup`, some `&` jobs) are then listed, to be stopped or left alone.
 
 The + next to "PROJECTS" (⌘N) adds projects (`project_panel.rs`):
 
@@ -51,6 +54,11 @@ The + next to "PROJECTS" (⌘N) adds projects (`project_panel.rs`):
   Passwords are asked for in the terminal and never kept. If the connection
   fails, the terminal stays and Return tries again. SSH terminals are not
   connected to again when the app starts.
+- Create: makes a new folder by the rules of `~/Rocos` (`create.rs`), then adds
+  it: `clients/YYYY-client-project`, `internal/name` or `study/name`, with their
+  usual folders and `STATUS.md` or `README.md`. `_biz` and `_data` are links to
+  the external disk, which must be connected for them. Internal projects become
+  a Git repository unless unchecked. Only there if `~/Rocos` is.
 
 "Edit" on a project changes or removes it; files are never touched. This works
 for projects added here. Those of the Claudex app are changed there.
@@ -59,7 +67,22 @@ The database of the Claudex app is only read. A copy is taken to `claudex.db`
 next to the state below whenever this window comes to the front and something
 changed; `--projects FILE` reads another database. Projects added here are in
 `projects.db` beside it, with the same columns. Projects whose folder is gone
-are shown but cannot be opened.
+are left out of the list until it is back.
+
+The arrow in front of a project shows its files (`file_tree.rs`; ⇧⌘E for the
+project on the screen). Folders are read when they are opened (`files.rs`) and
+follow changes by other programs, except over SSH, where "Refresh" does it. A
+double click opens a file in its app. Drag a file into a terminal, also from
+Finder, to type its path. The right button has the rest: new files and folders,
+renaming, the Trash. Files on other computers are only listed.
+
+All terminals and lists of one computer share one SSH connection
+(`~/.ssh/cdx-…`), which stays for two minutes after the last one is closed. So
+the files of a computer that wants a password can be listed as soon as one has
+logged in in a terminal.
+
+Drag projects to put them in another order. It is kept in `projects.db`, so the
+order in the Claudex app stays as it is. New projects appear at the top.
 
 ## Tabs and panes
 
@@ -123,3 +146,17 @@ searched; Esc returns to the prompt (`terminal/transcript.rs`).
 Cursor blinking.
 While composing in the middle of a line, the character under the caret is
 covered until the syllable is committed.
+
+## Icon
+
+`assets/icon.svg` is the source, also of the logo in the sidebar. After a
+change, make `assets/icon.icns` again (needs `brew install librsvg`):
+
+```sh
+d=$(mktemp -d)/icon.iconset; mkdir "$d"
+for n in 16 32 128 256 512; do
+  rsvg-convert -w $n assets/icon.svg -o "$d/icon_${n}x$n.png"
+  rsvg-convert -w $((n * 2)) assets/icon.svg -o "$d/icon_${n}x$n@2x.png"
+done
+iconutil -c icns "$d" -o assets/icon.icns
+```

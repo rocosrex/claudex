@@ -2,6 +2,7 @@
 //! the user's keys, agent and `~/.ssh/config`; passwords are asked for in the
 //! terminal and never kept.
 
+use crate::files::{Entry, Folder};
 use anyhow::{Context as _, bail};
 use std::io::Write;
 use std::path::Path;
@@ -23,7 +24,7 @@ pub struct Remote {
 }
 
 /// Also right for the shells of other systems.
-fn quote(text: &str) -> String {
+pub fn quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', r"'\''"))
 }
 
@@ -34,6 +35,27 @@ fn quote_path(path: &str) -> String {
         Some(rest) if rest.starts_with('/') => format!("\"$HOME\"{}", quote(rest)),
         _ => quote(path),
     }
+}
+
+/// It wants a password, which only a terminal can ask for.
+#[derive(Debug)]
+pub struct NoKey;
+
+impl std::fmt::Display for NoKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("This computer did not accept a key. You can still add the project: the terminal will ask for the password.")
+    }
+}
+
+impl std::error::Error for NoKey {}
+
+/// Where ssh keeps its connections, so that all terminals and lists of files
+/// of one computer share one: it is quick, and a password is asked for once.
+fn connections() -> Option<String> {
+    let folder = std::env::home_dir()?.join(".ssh");
+    let path = folder.join("cdx-%C").to_str()?.to_string();
+    // "%C" becomes 40 characters and ssh adds 17; the system allows 103
+    (folder.is_dir() && !path.contains(' ') && path.len() - 2 + 40 + 17 <= 103).then_some(path)
 }
 
 #[derive(Debug, PartialEq)]
@@ -52,7 +74,13 @@ impl Remote {
 
     fn options(&self) -> Vec<String> {
         // Remembers new computers, still refuses one that has changed
-        let mut options = vec!["-o".into(), "StrictHostKeyChecking=accept-new".into()];
+        let mut options = vec!["-o".into(), "StrictHostKeyChecking=accept-new".into(), "-o".into(), "ServerAliveInterval=30".into()];
+        if let Some(path) = connections() {
+            // Kept for a while after the last one is done
+            for option in ["ControlMaster=auto".into(), "ControlPersist=120".into(), format!("ControlPath={path}")] {
+                options.extend(["-o".into(), option]);
+            }
+        }
         if !self.key.is_empty() {
             let home = std::env::home_dir().unwrap_or_default();
             let key = self.key.strip_prefix("~/").map(|rest| home.join(rest).to_string_lossy().into_owned());
@@ -83,7 +111,7 @@ impl Remote {
             // the like. On lines of their own: a command may end in a comment
             there += &format!("{shell} -i -c {}", quote(&format!("{}\n{shell}", first.join("\n"))));
         }
-        let ssh: Vec<_> = ["ssh".into(), "-t".into(), "-o".into(), "ServerAliveInterval=30".into()]
+        let ssh: Vec<_> = ["ssh".into(), "-t".into()]
             .into_iter()
             .chain(self.options())
             .chain(["--".into(), self.destination(), format!("exec sh -c {}", quote(&there))])
@@ -99,33 +127,49 @@ impl Remote {
 
     /// Folders in `path` there. Takes a moment, and never asks for anything.
     pub fn list(&self, path: &str) -> anyhow::Result<Listing> {
-        // Pictures are taken with a server that must not get into known_hosts
-        #[cfg(feature = "snapshot")]
-        if let Ok(ssh) = std::env::var("CLAUDEX_SSH") {
-            return self.list_with(&ssh, path);
-        }
-        self.list_with("/usr/bin/ssh", path)
+        self.list_with(&program(), path)
+    }
+
+    /// Everything in `path` there. Like `list`.
+    pub fn files(&self, path: &str) -> anyhow::Result<Folder> {
+        self.files_with(&program(), path)
+    }
+
+    fn files_with(&self, ssh: &str, path: &str) -> anyhow::Result<Folder> {
+        let each = r#"for f in * .[!.]* ..?*; do
+  if [ -d "$f" ]; then t=d; elif [ -e "$f" ] || [ -L "$f" ]; then t=f; else continue; fi
+  printf '%s%s\0' "$t" "$f"
+done
+"#;
+        let (path, parts) = self.ask(ssh, path, each)?;
+        let entries = parts.iter().filter_map(|p| Some(Entry { name: p.get(1..)?.to_string(), folder: p.starts_with('d') })).collect();
+        Ok(Folder { path, entries, modified: None })
     }
 
     fn list_with(&self, ssh: &str, path: &str) -> anyhow::Result<Listing> {
-        const START: &str = "claudex-list";
-        let target = if path.is_empty() { "~" } else { path };
-        let script = format!(
-            r#"cd {} || exit 3
-printf '{START}\0%s\0' "$(pwd)"
-for d in */; do
+        let each = r#"for d in */; do
   [ -d "$d" ] || continue
   p=0
   for f in .git CLAUDE.md package.json Cargo.toml pyproject.toml requirements.txt go.mod pubspec.yaml CMakeLists.txt docker-compose.yml; do
     [ -e "$d$f" ] && p=1 && break
   done
-  printf '%s%s\0' "$p" "${{d%/}}"
+  printf '%s%s\0' "$p" "${d%/}"
 done
-"#,
-            quote_path(target)
-        );
+"#;
+        let (path, parts) = self.ask(ssh, path, each)?;
+        let mut folders: Vec<_> = parts.iter().filter_map(|p| Some((p.get(1..)?.to_string(), p.starts_with('1')))).collect();
+        folders.sort_by_cached_key(|(name, _)| name.to_lowercase());
+        Ok(Listing { path, folders })
+    }
+
+    /// Run a script in the folder there. Returns the full path of the folder
+    /// and what was printed, split at each \0.
+    fn ask(&self, ssh: &str, path: &str, script: &str) -> anyhow::Result<(String, Vec<String>)> {
+        const START: &str = "claudex-list";
+        let target = if path.is_empty() { "~" } else { path };
+        let script = format!("cd {} || exit 3\nprintf '{START}\\0%s\\0' \"$(pwd)\"\n{script}", quote_path(target));
         let mut child = Command::new(ssh)
-            .args(["-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2"])
+            .args(["-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10"])
             .args(self.options())
             .args(["--", &self.destination(), "exec sh -s"])
             .stdin(Stdio::piped())
@@ -145,16 +189,23 @@ done
                 bail!("There is no folder {target}");
             }
             if error.contains("Permission denied") {
-                bail!("This computer did not accept a key. You can still add the project: the terminal will ask for the password.");
+                return Err(NoKey.into());
             }
             bail!("{error}");
         };
         let mut parts = list.split('\0');
         let path = parts.next().unwrap_or_default().to_string();
-        let mut folders: Vec<_> = parts.filter_map(|p| Some((p.get(1..)?.to_string(), p.starts_with('1')))).filter(|(name, _)| !name.is_empty()).collect();
-        folders.sort_by_cached_key(|(name, _)| name.to_lowercase());
-        Ok(Listing { path, folders })
+        Ok((path, parts.filter(|p| p.len() > 1).map(String::from).collect()))
     }
+}
+
+fn program() -> String {
+    // Pictures are taken with a server that must not get into known_hosts
+    #[cfg(feature = "snapshot")]
+    if let Ok(ssh) = std::env::var("CLAUDEX_SSH") {
+        return ssh;
+    }
+    "/usr/bin/ssh".into()
 }
 
 /// Only for git
@@ -210,7 +261,14 @@ mod tests {
         assert_eq!(list.folders, [("app".to_string(), true), ("Notes".into(), false)]);
         assert!(list.path.ends_with("it's 한글 $x"));
         let args = std::fs::read_to_string(directory.join("args")).unwrap();
-        assert!(args.contains("BatchMode=yes") && args.contains("-p\n2222\n") && args.contains("--\nme@box\n") && !args.contains('~'));
+        assert!(args.contains("BatchMode=yes") && args.contains("-p\n2222\n") && args.contains("--\nme@box\n") && !args.contains("~/"));
+        std::fs::write(folder.join(".env"), "").unwrap();
+        std::fs::write(folder.join("line\nbreak"), "").unwrap();
+        let files = remote.files_with(ssh.to_str().unwrap(), folder.to_str().unwrap()).unwrap();
+        let mut names: Vec<_> = files.entries.iter().map(|e| (e.name.as_str(), e.folder)).collect();
+        names.sort();
+        assert_eq!((names, files.path), (vec![(".env", false), ("Notes", true), ("app", true), ("line\nbreak", false)], list.path.clone()));
+        assert!(remote.files_with(ssh.to_str().unwrap(), folder.join("Notes").to_str().unwrap()).unwrap().entries.is_empty());
         let home = remote.list_with(ssh.to_str().unwrap(), "").unwrap();
         assert_eq!(Path::new(&home.path).canonicalize().unwrap(), std::env::home_dir().unwrap().canonicalize().unwrap());
         assert!(remote.list_with(ssh.to_str().unwrap(), "/no/such").unwrap_err().to_string().contains("no folder"));

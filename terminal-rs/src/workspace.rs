@@ -7,13 +7,14 @@ use crate::projects::{Project, Projects};
 use crate::settings_panel::{Closed, SettingsPanel};
 use crate::sidebar::{Buttons, OpenSpace, Sidebar, SidebarEvent};
 use crate::state::{SavedTab, SavedWindow, State, sidebar_width};
+use crate::terminal::process::{self, Process};
 use crate::terminal::session::GridSize;
 use crate::terminal::tabs::{Opened, Shared, Tabs, TabsEvent, on_actions};
 use crate::terminal::view::Quit;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const MIN_SIDEBAR: Pixels = px(140.);
 /// Left for the terminals, however wide the sidebar is
@@ -21,7 +22,7 @@ const MIN_TERMINALS: Pixels = px(300.);
 /// Easier to grab than the line that is drawn
 const HANDLE: Pixels = px(8.);
 
-actions!(workspace, [OpenSettings, ToggleSidebar, FindProject, ToggleTerminals, ToggleOnTop, NewProject]);
+actions!(workspace, [OpenSettings, ToggleSidebar, FindProject, ToggleTerminals, ToggleOnTop, NewProject, ToggleFiles]);
 
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
@@ -30,6 +31,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-shift-b", ToggleTerminals, None),
         KeyBinding::new("cmd-p", FindProject, None),
         KeyBinding::new("cmd-n", NewProject, None),
+        KeyBinding::new("cmd-shift-e", ToggleFiles, None),
         KeyBinding::new("cmd-shift-w", Quit, None),
     ]);
 }
@@ -92,6 +94,10 @@ pub struct Workspace {
     _bounds: Subscription,
     panel: Option<Panel>,
     window_title: SharedString,
+    /// When the last terminal ended and was replaced
+    replaced: Option<Instant>,
+    /// The user has agreed to quit
+    closing: bool,
     /// Where to keep the state, and what is there already
     store: Option<PathBuf>,
     stored: Option<State>,
@@ -118,6 +124,8 @@ impl Workspace {
             _bounds: cx.observe_window_bounds(window, |this, window, cx| this.settle(window, cx)),
             panel: None,
             window_title: SharedString::default(),
+            replaced: None,
+            closing: false,
             store: None,
             stored: None,
         };
@@ -126,7 +134,8 @@ impl Workspace {
 
         let weak = cx.weak_entity();
         window.on_window_should_close(cx, move |window, cx| {
-            weak.update(cx, |this, cx| this.may_close(window, cx)).unwrap_or(true)
+            // `close` has things to do first
+            weak.update(cx, |this, cx| this.ask_to_quit(window, cx)).is_err()
         });
         cx.spawn_in(window, async move |this, cx| {
             loop {
@@ -197,14 +206,60 @@ impl Workspace {
     fn remove(&mut self, tabs: EntityId, window: &mut Window, cx: &mut Context<Self>) {
         let Some(index) = self.spaces.iter().position(|s| s.tabs.entity_id() == tabs) else { return };
         if self.spaces.len() == 1 {
-            return self.close(window, cx); // main() quits with the last window
+            return self.replace(window, cx);
         }
         self.spaces.remove(index);
         let last = self.spaces.len() - 1;
         if index > last {
-            self.go(last, window, cx);
+            self.go_on(last, window, cx);
         }
         cx.notify();
+    }
+
+    /// `go` when a terminal ended, maybe by itself: a project that is being
+    /// entered stays.
+    fn go_on(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let panel = self.panel.take();
+        self.go(index, window, cx);
+        if let Some(Panel::Project(view, _)) = &panel {
+            view.focus_handle(cx).focus(window, cx);
+            self.panel = panel;
+        }
+    }
+
+    /// The very last terminal ended. There are still the projects, so go on
+    /// with a new one in "General".
+    fn replace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.projects.is_none() {
+            return self.close(window, cx); // main() quits with the last window
+        }
+        let grid = self.tabs().read(cx).active().read(cx).grid();
+        // A shell that cannot start would be opened again and again
+        let at_once = self.replaced.is_some_and(|t| t.elapsed() < Duration::from_secs(1));
+        let opened = if at_once { None } else { self.shared.open(std::env::home_dir(), grid, window, cx) };
+        let Some(opened) = opened else { return self.ask_to_retry(window, cx) };
+        self.replaced = Some(Instant::now());
+        self.add(None, None, opened, window, cx);
+        self.go_on(0, window, cx);
+        self.spaces.remove(0); // the one that ended
+    }
+
+    fn ask_to_retry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let answer = window.prompt(PromptLevel::Warning, "The terminal ended right away", Some("Open another one?"), &["Try Again", "Quit"], cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let quit = answer.await == Ok(1);
+            this.update_in(cx, |this, window, cx| {
+                if quit {
+                    return this.close(window, cx);
+                }
+                this.replaced = None;
+                // Unless a project was opened meanwhile
+                if this.spaces.len() == 1 {
+                    this.replace(window, cx);
+                }
+            })
+        })
+        .detach_and_log_err(cx);
     }
 
     fn project(&self, id: &str, cx: &App) -> Option<Project> {
@@ -346,6 +401,17 @@ impl Workspace {
             SidebarEvent::ToggleTerminals => this.toggle_terminals(window, cx),
             SidebarEvent::NewProject => this.new_project(window, cx),
             SidebarEvent::Edit(project) => _ = this.show_panel(Some(project.clone()), window, cx),
+            SidebarEvent::Typing => {
+                this.panel = None;
+                this.tabs().clone().update(cx, |tabs, cx| tabs.leave(cx));
+            }
+            SidebarEvent::Insert(path) => {
+                this.show_terminals(window, cx);
+                let terminal = this.tabs().read(cx).active().clone();
+                terminal.update(cx, |terminal, cx| terminal.insert_paths(&[path], cx));
+                this.focus_terminal(window, cx);
+            }
+            SidebarEvent::Arranged(ids) => this.arrange(ids, window, cx),
             SidebarEvent::Dropped(paths) => this.add_folders(paths.clone(), window, cx),
             SidebarEvent::ToggleOnTop => this.set_on_top(!this.on_top, window, cx),
         });
@@ -366,6 +432,15 @@ impl Workspace {
             sidebar.update(cx, |sidebar, cx| sidebar.set_projects(projects, problem, cx));
         }
         self.refresh_title(window, cx);
+    }
+
+    fn arrange(&mut self, ids: &[String], window: &mut Window, cx: &mut Context<Self>) {
+        let Some(list) = &self.projects else { return };
+        let result = list.source.arrange(ids);
+        self.load_projects(window, cx);
+        if let (Err(error), Some(list)) = (result, &self.projects) {
+            list.sidebar.update(cx, |sidebar, cx| sidebar.fail(format!("The order could not be saved: {error:#}"), cx));
+        }
     }
 
     fn focus_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -450,6 +525,16 @@ impl Workspace {
         }
         self.sidebar_shown = !self.sidebar_shown;
         self.focus_terminal(window, cx);
+    }
+
+    /// The files of the project on the screen.
+    fn toggle_files(&mut self, _: &ToggleFiles, _: &mut Window, cx: &mut Context<Self>) {
+        let project = self.spaces.last().and_then(|s| s.project.clone());
+        if let (Some(id), Some(list)) = (project, &self.projects) {
+            self.sidebar_shown = true;
+            list.sidebar.update(cx, |sidebar, cx| sidebar.toggle_files(&id, cx));
+            cx.notify();
+        }
     }
 
     /// What fits into the window.
@@ -637,24 +722,102 @@ impl Workspace {
     }
 
     /// Closing the window keeps its tabs for the next time.
-    fn close(&mut self, window: &mut Window, cx: &App) {
+    /// Closes the terminals and then the window. In between it asks about the
+    /// programs that did not end with their terminal.
+    fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if std::mem::replace(&mut self.closing, true) {
+            return;
+        }
         self.save(window, cx);
         self.store = None;
-        window.remove_window();
+        let views: Vec<_> = self.spaces.iter().flat_map(|s| s.tabs.read(cx).views().cloned().collect::<Vec<_>>()).collect();
+        let sessions = || views.iter().map(|v| v.read(cx).session());
+        let roots: Vec<_> = sessions().filter_map(|s| s.root()).collect();
+        if roots.is_empty() {
+            return window.remove_window();
+        }
+        let front: Vec<_> = sessions().filter_map(|s| s.foreground()).collect();
+        let processes = process::family(&roots);
+        sessions().for_each(|s| s.hang_up());
+        cx.spawn_in(window, async move |this, cx| {
+            let left = settle(processes, &front, cx).await;
+            if !left.is_empty() {
+                let one = process::describe(&left).len() == 1;
+                let question = if one { "A program is still running" } else { "Some programs are still running" };
+                let detail = format!("Not stopped by closing the terminals:\n\n{}", list(&left));
+                let answer = cx.prompt(PromptLevel::Warning, question, Some(&detail), &["Stop and Quit", "Leave Running and Quit"]);
+                if answer.await == Ok(0) {
+                    let left = stop(left, cx).await;
+                    if !left.is_empty() {
+                        let detail = format!("They go on without the app:\n\n{}", list(&left));
+                        cx.prompt(PromptLevel::Critical, "Some programs could not be stopped", Some(&detail), &["Quit"]).await.ok();
+                    }
+                }
+            }
+            this.update_in(cx, |_, window, _| window.remove_window())
+        })
+        .detach_and_log_err(cx);
     }
 
-    /// False if the user has to be asked first; the window then closes from
-    /// the answer.
-    fn may_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    /// Only a plain terminal with nothing running quits without a question.
+    fn ask_to_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.closing {
+            return;
+        }
         // Also those of projects that are not on the screen
         let running: Vec<_> = self.spaces.iter().flat_map(|s| s.tabs.read(cx).running(cx)).collect();
-        if running.is_empty() {
-            self.save(window, cx);
-            return true;
+        if running.is_empty() && self.projects.is_none() {
+            return self.close(window, cx);
         }
-        self.shared.ask("Close the window?", &running, window, cx, |this: &mut Self, window, cx| this.close(window, cx));
-        false
+        self.shared.ask("Quit Claudex Terminal?", "Quit", &running, window, cx, |this: &mut Self, window, cx| this.close(window, cx));
     }
+}
+
+fn list(processes: &[Process]) -> String {
+    const MOST: usize = 10;
+    let mut lines = process::describe(processes);
+    if lines.len() > MOST {
+        let more = lines.len() - MOST;
+        lines.truncate(MOST);
+        lines.push(format!("and {more} more"));
+    }
+    lines.join("\n")
+}
+
+const TICK: Duration = Duration::from_millis(50);
+
+/// What is left once the terminals are closed. The programs that were in front
+/// get some time to clean up; the others would have ended at once.
+async fn settle(mut processes: Vec<Process>, front: &[i32], cx: &AsyncWindowContext) -> Vec<Process> {
+    let mut quiet = 0;
+    for _ in 0..60 {
+        cx.background_executor().timer(TICK).await;
+        processes = process::remaining(&processes);
+        quiet = if processes.iter().any(|p| front.contains(&p.pid)) { 0 } else { quiet + 1 };
+        if processes.is_empty() || quiet > 10 {
+            break;
+        }
+    }
+    processes
+}
+
+/// Asks them to end, and after a while makes them. Returns those that did not.
+async fn stop(mut processes: Vec<Process>, cx: &AsyncWindowContext) -> Vec<Process> {
+    for signal in [libc::SIGTERM, libc::SIGKILL] {
+        processes = process::remaining(&processes);
+        for process in &processes {
+            process.signal(signal);
+            process.signal(libc::SIGCONT); // a suspended one would not notice
+        }
+        for _ in 0..60 {
+            if processes.is_empty() {
+                return processes;
+            }
+            cx.background_executor().timer(TICK).await;
+            processes = process::remaining(&processes);
+        }
+    }
+    processes
 }
 
 impl Render for Workspace {
@@ -692,13 +855,12 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &ToggleSidebar, window, cx| this.toggle_sidebar(window, cx)))
             .on_action(cx.listener(|this, _: &FindProject, window, cx| this.find_project(window, cx)))
             .on_action(cx.listener(|this, _: &ToggleTerminals, window, cx| this.toggle_terminals(window, cx)))
+            .on_action(cx.listener(Self::toggle_files))
             .on_action(cx.listener(|this, _: &NewProject, window, cx| this.new_project(window, cx)))
             .on_action(cx.listener(|this, _: &ToggleOnTop, window, cx| this.set_on_top(!this.on_top, window, cx)))
             .on_action(cx.listener(|this, _: &OpenSettings, window, cx| this.toggle_settings(window, cx)))
             .on_action(cx.listener(|this, _: &Quit, window, cx| {
-                if this.may_close(window, cx) {
-                    this.close(window, cx);
-                }
+                this.ask_to_quit(window, cx);
             }))
             .children(sidebar.map(|sidebar| div().flex_none().w(width).h_full().child(sidebar)))
             // An entity is laid out by its own style, so give it its place here
@@ -866,10 +1028,114 @@ mod tests {
         assert_eq!(spaces(&workspace, cx), [None]);
         cx.simulate_keystrokes("enter");
         assert_eq!(typed(&written, 0), "\r");
-        cx.simulate_keystrokes("cmd-w");
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[gpui::test]
+    fn the_app_stays_when_the_last_terminal_ends(cx: &mut TestAppContext) {
+        let (workspace, written, cx) = open_window(cx);
+        let directory = with_projects(&workspace, "last", cx);
+        let end = |cx: &mut VisualTestContext| {
+            let terminal = workspace.read_with(cx, |w, cx| w.tabs().read(cx).active().clone());
+            terminal.update(cx, |_, cx| cx.emit(TerminalEvent::Exited));
+            cx.run_until_parked();
+        };
+        let some_time_later = |cx: &mut VisualTestContext| workspace.update(cx, |w, _| w.replaced = w.replaced.and_then(|t| t.checked_sub(Duration::from_secs(5))));
+        // That of a project, while "General" has none
+        click("project-0", cx);
+        click("general", cx);
+        end(cx);
+        assert_eq!(spaces(&workspace, cx), [id("한글 앱")]);
+        cx.simulate_keystrokes("cmd-n");
+        end(cx);
+        assert_eq!((spaces(&workspace, cx), count(&workspace, cx)), (vec![None], 1));
+        assert!(cx.debug_bounds("project-panel").is_some(), "what was typed is not lost");
+        cx.simulate_keystrokes("escape enter");
+        assert_eq!(typed(&written, 2), "\r");
+        some_time_later(cx);
+        cx.simulate_keystrokes("cmd-w enter");
+        assert_eq!((spaces(&workspace, cx), typed(&written, 3)), (vec![None], "\r".into()));
+
+        // One that ends at once is not opened for ever
+        assert!(!cx.has_pending_prompt());
+        end(cx);
+        assert_eq!(cx.pending_prompt().unwrap().0, "The terminal ended right away");
+        cx.simulate_prompt_answer("Try Again");
+        cx.run_until_parked();
+        cx.simulate_keystrokes("enter");
+        assert_eq!(typed(&written, 4), "\r");
+        end(cx);
+        cx.simulate_prompt_answer("Quit");
         cx.run_until_parked();
         assert!(cx.windows().is_empty());
         std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[gpui::test]
+    fn quitting_asks_first(cx: &mut TestAppContext) {
+        let (workspace, _, cx) = open_window(cx);
+        let directory = with_projects(&workspace, "quit", cx);
+        cx.simulate_keystrokes("cmd-q");
+        cx.simulate_keystrokes("cmd-q"); // asked only once
+        assert_eq!(cx.pending_prompt().unwrap().0, "Quit Claudex Terminal?");
+        cx.simulate_prompt_answer("Cancel");
+        cx.run_until_parked();
+        assert!(!cx.has_pending_prompt() && cx.windows().len() == 1);
+        assert!(!cx.simulate_close(), "the red button asks too");
+        cx.simulate_prompt_answer("Quit");
+        cx.run_until_parked();
+        assert!(cx.windows().is_empty());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// Quit while a program runs that ignores the end of its terminal.
+    fn quit_with_a_stubborn_program(seconds: &str, answer: &str, cx: &mut TestAppContext) -> Vec<Process> {
+        let (workspace, _, cx) = open_window(cx);
+        let command = format!("nohup sleep {seconds} >/dev/null 2>&1 & sleep {seconds}");
+        let (busy, _) = Session::spawn(Some(command), None, GridSize { cols: 80, rows: 24 }).unwrap();
+        let root = busy.root().unwrap();
+        let sleeping = || -> Vec<_> {
+            let all = process::family(&[root]);
+            all.into_iter().filter(|p| process::describe(std::slice::from_ref(p))[0].starts_with(&format!("sleep {seconds} ("))).collect()
+        };
+        let started = Instant::now();
+        while sleeping().len() < 2 && started.elapsed() < Duration::from_secs(20) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let programs = sleeping();
+        assert_eq!(programs.len(), 2);
+        workspace.update_in(cx, |w, window, cx| {
+            w.add(id("Other"), None, (busy, futures::channel::mpsc::unbounded().1), window, cx);
+            w.go(0, window, cx);
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("cmd-q");
+        cx.simulate_prompt_answer("Quit");
+        // Time is not real in here, but that of the programs is
+        let mut asked = false;
+        while !cx.windows().is_empty() && started.elapsed() < Duration::from_secs(40) {
+            cx.executor().advance_clock(TICK);
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(20));
+            let Some((question, detail)) = cx.pending_prompt() else { continue };
+            assert!(question.ends_with("still running") && detail.contains(&format!("sleep {seconds}")), "{question} {detail}");
+            assert!(!std::mem::replace(&mut asked, true));
+            cx.simulate_prompt_answer(answer);
+        }
+        assert!(asked && cx.windows().is_empty());
+        process::remaining(&programs)
+    }
+
+    #[gpui::test]
+    fn programs_that_outlive_their_terminal_are_stopped(cx: &mut TestAppContext) {
+        assert_eq!(quit_with_a_stubborn_program("986", "Stop and Quit", cx), []);
+    }
+
+    #[gpui::test]
+    fn programs_that_outlive_their_terminal_are_left_alone(cx: &mut TestAppContext) {
+        let left = quit_with_a_stubborn_program("987", "Leave Running and Quit", cx);
+        assert_eq!(left.len(), 1, "the one in front ended with its terminal");
+        left.iter().for_each(|p| p.signal(libc::SIGKILL));
     }
 
     #[gpui::test]
@@ -929,6 +1195,165 @@ mod tests {
         click("project-1", cx);
         cx.simulate_keystrokes("enter");
         assert_eq!(typed(&written, 1), "\r");
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[gpui::test]
+    fn projects_can_be_dragged_into_another_order(cx: &mut TestAppContext) {
+        let (workspace, written, cx) = open_window(cx);
+        let directory = with_projects(&workspace, "order", cx);
+        // The program wants every mouse event, but not those of the drag
+        feed(&tabs(&workspace, cx), 0, "\x1b[?1003h\x1b[?1006h", cx);
+        let source = std::fs::read(directory.join("source.db")).unwrap();
+        let drag = |from: &'static str, to: Point<Pixels>, cx: &mut VisualTestContext| {
+            let (left, none) = (Some(MouseButton::Left), Modifiers::default());
+            let start = cx.debug_bounds(from).unwrap().center();
+            cx.simulate_mouse_move(start, None, none);
+            cx.simulate_mouse_down(start, MouseButton::Left, none);
+            cx.simulate_mouse_move(start + point(px(0.), px(6.)), left, none);
+            cx.simulate_mouse_move(to, left, none);
+            cx.simulate_mouse_up(to, MouseButton::Left, none);
+            cx.run_until_parked();
+        };
+        let at = |selector: &'static str, cx: &mut VisualTestContext| cx.debug_bounds(selector).unwrap().center();
+        let to = at("project-2", cx);
+        drag("project-0", to, cx);
+        assert_eq!(names(&workspace, cx), ["Server", "Other", "한글 앱"]);
+        let to = at("project-0", cx);
+        drag("project-1", to, cx);
+        assert_eq!(names(&workspace, cx), ["Other", "Server", "한글 앱"]);
+        let to = at("list-end", cx);
+        drag("project-0", to, cx);
+        assert_eq!(names(&workspace, cx), ["Server", "한글 앱", "Other"]);
+        // Nowhere: on itself, "General", a terminal
+        let own = at("project-1", cx);
+        let general = at("general", cx);
+        for to in [own, general, point(px(600.), px(300.))] {
+            drag("project-1", to, cx);
+            assert_eq!(names(&workspace, cx), ["Server", "한글 앱", "Other"]);
+        }
+        assert_eq!(spaces(&workspace, cx), [None], "a drag is not a click");
+        assert!(nothing_typed(&written));
+        // Kept, and the other app does not notice
+        workspace.update_in(cx, |w, window, cx| w.load_projects(window, cx));
+        assert_eq!(names(&workspace, cx), ["Server", "한글 앱", "Other"]);
+        assert_eq!(std::fs::read(directory.join("source.db")).unwrap(), source);
+        click("project-1", cx);
+        assert_eq!(spaces(&workspace, cx), [None, id("한글 앱")]);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[gpui::test]
+    fn files_are_listed_below_their_project(cx: &mut TestAppContext) {
+        let (workspace, written, cx) = open_window(cx);
+        let directory = with_projects(&workspace, "files", cx);
+        let project = directory.join("other");
+        std::fs::create_dir_all(project.join("src/안쪽")).unwrap();
+        std::fs::create_dir(project.join("node_modules")).unwrap();
+        for file in ["src/main.rs", "it's 한글.md", ".env"] {
+            std::fs::write(project.join(file), "").unwrap();
+        }
+        let shown = |selector: &'static str, cx: &mut VisualTestContext| cx.debug_bounds(selector).is_some();
+        let later = |cx: &mut VisualTestContext| {
+            cx.executor().advance_clock(Duration::from_millis(1100));
+            cx.run_until_parked();
+        };
+        let menu = |selector: &'static str, item: &'static str, cx: &mut VisualTestContext| {
+            let at = cx.debug_bounds(selector).unwrap().center();
+            cx.simulate_mouse_down(at, MouseButton::Right, Modifiers::default());
+            cx.simulate_mouse_up(at, MouseButton::Right, Modifiers::default());
+            cx.run_until_parked();
+            click(item, cx);
+        };
+        click("files-2", cx);
+        assert_eq!(spaces(&workspace, cx), [None], "only the files are shown");
+        assert!(shown("file:src", cx) && shown("file:it's 한글.md", cx) && !shown("file:main.rs", cx));
+        assert!(!shown("file:.env", cx) && !shown("file:node_modules", cx));
+        click("file:src", cx);
+        assert!(shown("file:main.rs", cx) && shown("file:안쪽", cx));
+        assert!(cx.debug_bounds("file:main.rs").unwrap().top() < cx.debug_bounds("file:it's 한글.md").unwrap().top());
+
+        // Changes by other programs
+        std::fs::write(project.join("src/new.rs"), "").unwrap();
+        std::fs::File::open(project.join("src")).unwrap().set_modified(std::time::SystemTime::now() + Duration::from_secs(5)).unwrap();
+        later(cx);
+        assert!(shown("file:new.rs", cx));
+
+        // Paths for the terminal
+        menu("file:it's 한글.md", "menu:Insert Path in Terminal", cx);
+        let path = project.join("it's 한글.md").to_str().unwrap().replace('\'', r"'\''");
+        assert_eq!(typed(&written, 0), format!("'{path}' "));
+        let from = cx.debug_bounds("file:main.rs").unwrap().center();
+        let to = point(px(600.), px(300.));
+        cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_move(from + point(px(0.), px(6.)), Some(MouseButton::Left), Modifiers::default());
+        cx.simulate_mouse_move(to, Some(MouseButton::Left), Modifiers::default());
+        cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(typed(&written, 0), format!("{} ", project.join("src/main.rs").display()));
+
+        // Names are typed in place, and the terminal gets nothing of it
+        let write = |text: &str, cx: &mut VisualTestContext| {
+            assert!(cx.debug_bounds("file-name").is_some());
+            cx.simulate_input(text);
+        };
+        menu("file:src", "menu:Rename", cx);
+        write("lib", cx);
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert!(project.join("lib/main.rs").exists() && shown("file:main.rs", cx), "it stays open");
+        menu("file:lib", "menu:New File", cx);
+        write("a.txt", cx);
+        cx.simulate_keystrokes("enter");
+        menu("files-2", "menu:New Folder", cx);
+        write("lib", cx);
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert!(project.join("lib/a.txt").is_file() && project.join("lib/main.rs").exists());
+        menu("file:lib", "menu:New Folder", cx);
+        write("no", cx);
+        cx.simulate_keystrokes("escape");
+        assert!(!project.join("lib/no").exists() && !shown("file-name", cx));
+        assert!(nothing_typed(&written));
+        cx.simulate_keystrokes("enter");
+        assert_eq!(typed(&written, 0), "\r", "the terminal has the keyboard again");
+
+        menu("files-2", "menu:Show Hidden Files", cx);
+        assert!(shown("file:.env", cx) && shown("file:node_modules", cx));
+        click("files-2", cx);
+        assert!(!shown("file:lib", cx));
+        click("project-2", cx);
+        cx.simulate_keystrokes("cmd-shift-e");
+        cx.run_until_parked();
+        assert!(shown("file:lib", cx));
+        // Gone with the project's folder
+        std::fs::rename(&project, directory.join("moved")).unwrap();
+        workspace.update_in(cx, |w, window, cx| w.load_projects(window, cx));
+        cx.run_until_parked();
+        assert!(!shown("files", cx));
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[gpui::test]
+    fn projects_without_a_folder_are_left_out(cx: &mut TestAppContext) {
+        let (workspace, _, cx) = open_window(cx);
+        let directory = with_projects(&workspace, "away", cx);
+        let away = directory.with_extension("moved");
+        let reload = |cx: &mut VisualTestContext| {
+            workspace.update_in(cx, |w, window, cx| w.load_projects(window, cx));
+            cx.run_until_parked();
+        };
+        std::fs::rename(directory.join("other"), &away).unwrap();
+        reload(cx);
+        assert!(cx.debug_bounds("project-1").is_some() && cx.debug_bounds("project-2").is_none());
+        // Back by itself with its folder, and it stays while it is open
+        std::fs::rename(&away, directory.join("other")).unwrap();
+        reload(cx);
+        click("project-2", cx);
+        std::fs::rename(directory.join("other"), &away).unwrap();
+        reload(cx);
+        assert!(cx.debug_bounds("project-2").is_some());
+        std::fs::remove_dir_all(away).unwrap();
         std::fs::remove_dir_all(directory).unwrap();
     }
 
@@ -1128,6 +1553,81 @@ mod tests {
     }
 
     #[gpui::test]
+    fn projects_can_be_created(cx: &mut TestAppContext) {
+        let (workspace, written, cx) = open_window(cx);
+        let directory = with_projects(&workspace, "create", cx);
+        let places = crate::create::Places { root: directory.join("Rocos"), vault: directory.join("vault") };
+        std::fs::create_dir_all(&places.root).unwrap();
+        let open = |places: Option<crate::create::Places>, cx: &mut VisualTestContext| {
+            cx.simulate_keystrokes("cmd-n");
+            workspace.update_in(cx, |w, _, cx| match &w.panel {
+                Some(Panel::Project(panel, _)) => panel.clone().update(cx, |panel, cx| panel.set_places(places, cx)),
+                _ => panic!("no panel"),
+            });
+            cx.run_until_parked();
+        };
+        open(None, cx);
+        assert!(cx.debug_bounds("tab-create").is_none(), "there is no place for them");
+        cx.simulate_keystrokes("escape");
+
+        open(Some(places.clone()), cx);
+        click("tab-create", cx);
+        assert!(cx.debug_bounds("input-folder").is_some() && cx.debug_bounds("input-client").is_none());
+        cx.simulate_keystrokes("enter");
+        assert!(cx.debug_bounds("problem").is_some(), "it has no name");
+        type_text(&workspace, "새 도구", cx);
+        assert!(cx.debug_bounds("input-name").is_none());
+        click("icon-1", cx);
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("project-panel").is_none());
+        assert_eq!(names(&workspace, cx)[0], "새 도구");
+        assert_eq!(spaces(&workspace, cx).len(), 2, "it is opened");
+        let path = places.root.join("internal/새 도구");
+        assert!(path.join("docs/planning").is_dir() && path.join(".git").is_dir());
+
+        // Without the disk nothing is created, and what was typed stays
+        open(Some(places.clone()), cx);
+        click("tab-create", cx);
+        click("kind-client", cx);
+        assert!(cx.debug_bounds("option-git").is_none());
+        type_text(&workspace, "KRRI", cx);
+        cx.simulate_keystrokes("shift-tab");
+        type_text(&workspace, "2025", cx);
+        cx.simulate_keystrokes("shift-tab");
+        type_text(&workspace, "선로", cx);
+        click("submit", cx);
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("problem").is_some());
+        assert!(!places.root.join("clients").exists());
+        std::fs::create_dir_all(&places.vault).unwrap();
+        click("submit", cx);
+        cx.run_until_parked();
+        assert_eq!(names(&workspace, cx)[0], "2025-KRRI-선로");
+        assert!(places.root.join("clients/2025-KRRI-선로/_biz/contracts").is_dir());
+        assert!(nothing_typed(&written));
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// Key by key, as from a keyboard without an input method.
+    #[gpui::test]
+    fn keys_reach_the_fields_of_the_panel(cx: &mut TestAppContext) {
+        let (workspace, written, cx) = open_window(cx);
+        let directory = with_projects(&workspace, "panel-keys", cx);
+        cx.simulate_keystrokes("cmd-n");
+        cx.simulate_input("x"); // no field has the keyboard
+        click("tab-ssh", cx);
+        cx.simulate_input("my host");
+        let text = workspace.update_in(cx, |w, window, cx| match &w.panel {
+            Some(Panel::Project(panel, _)) => panel.read(cx).focused(window, cx).read(cx).text().to_string(),
+            _ => panic!("no panel"),
+        });
+        assert_eq!(text, "my host");
+        assert!(nothing_typed(&written));
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[gpui::test]
     fn cancelling_adds_nothing(cx: &mut TestAppContext) {
         let (workspace, written, cx) = open_window(cx);
         let directory = with_projects(&workspace, "cancel", cx);
@@ -1270,6 +1770,7 @@ mod tests {
         click("general", cx);
         let before = workspace.update_in(cx, |w, window, cx| w.state(window, cx));
         cx.simulate_keystrokes("cmd-q");
+        cx.simulate_prompt_answer("Quit");
         cx.run_until_parked();
         assert!(cx.windows().is_empty());
 

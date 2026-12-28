@@ -1,10 +1,13 @@
 //! The list of projects, by which the window goes from one to another.
 
 use crate::field::{Field, FieldEvent};
+use crate::file_tree::{FileTree, TreeEvent};
+use crate::files::Root;
 use crate::{hangul, palette};
 use crate::projects::{Place, Project};
 use gpui::prelude::FluentBuilder;
 use gpui::*;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -21,6 +24,12 @@ pub enum SidebarEvent {
     ToggleOnTop,
     NewProject,
     Edit(Project),
+    /// All ids, in their new order
+    Arranged(Vec<String>),
+    /// The keyboard is wanted here
+    Typing,
+    /// Type this path into the terminal
+    Insert(String),
     /// Folders were dropped here
     Dropped(Vec<PathBuf>),
 }
@@ -33,13 +42,13 @@ pub struct Buttons {
     pub on_top: bool,
 }
 
-const LOGO: &[u8] = include_bytes!("../../assets/claudex.svg");
+const LOGO: &[u8] = include_bytes!("../assets/icon.svg");
 /// The icons are those of the Electron app
 const PANES: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.3"><rect x="1.5" y="2.5" width="13" height="11" rx="2"/><path d="M6 2.5v11"/></svg>"##;
 const PIN: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"><path d="M5.5 2h5M6.25 2v4.5L4 9.5h8L9.75 6.5V2"/><path d="M8 9.5V14"/></svg>"##;
 const PINNED: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"><path fill="#000" d="M5.5 2h5M6.25 2v4.5L4 9.5h8L9.75 6.5V2"/><path d="M8 9.5V14"/></svg>"##;
 
-struct Tooltip(&'static str);
+pub(crate) struct Tooltip(pub SharedString);
 
 impl Render for Tooltip {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
@@ -53,7 +62,35 @@ impl Render for Tooltip {
             .border_color(rgb(theme.line))
             .text_size(px(12.))
             .text_color(rgb(theme.foreground))
-            .child(self.0)
+            .child(self.0.clone())
+    }
+}
+
+/// A project on its way to another place in the list.
+struct DraggedProject {
+    id: String,
+    /// Among all projects
+    from: usize,
+    label: SharedString,
+}
+
+/// Follows the mouse
+pub(crate) struct Ghost(pub SharedString);
+
+impl Render for Ghost {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let theme = palette::theme();
+        div()
+            .px(px(8.))
+            .py(px(4.))
+            .rounded(px(5.))
+            .opacity(0.9)
+            .bg(rgb(theme.bar_active))
+            .border_1()
+            .border_color(rgb(theme.accent))
+            .text_size(px(13.))
+            .text_color(rgb(theme.bar_strong))
+            .child(self.0.clone())
     }
 }
 
@@ -83,10 +120,22 @@ impl Item<'_> {
     }
 }
 
+/// Where the files of a project are.
+fn root(project: &Project) -> Option<Root> {
+    match &project.place {
+        Place::Folder(path) => Some(Root::Here(path.components().collect())),
+        Place::Ssh(remote) => Some(Root::There(remote.clone())),
+        Place::Missing(_) => None,
+    }
+}
+
 pub struct Sidebar {
     projects: Vec<Project>,
     /// Why some may be missing
     problem: Option<SharedString>,
+    /// The files of projects, by id
+    trees: HashMap<String, (Entity<FileTree>, [Subscription; 2])>,
+    scroll: ScrollHandle,
     field: Entity<Field>,
     /// Among those shown; opened by Return
     selected: usize,
@@ -128,15 +177,79 @@ impl Sidebar {
             }
         });
         let logo = Arc::new(Image::from_bytes(ImageFormat::Svg, LOGO.to_vec()));
-        Self { projects: Vec::new(), problem: None, field, selected: 0, open: Vec::new(), buttons: Buttons::default(), logo, _events: events }
+        Self { projects: Vec::new(), problem: None, trees: HashMap::new(), scroll: ScrollHandle::new(), field, selected: 0, open: Vec::new(), buttons: Buttons::default(), logo, _events: events }
     }
 
     pub fn set_projects(&mut self, projects: Vec<Project>, problem: Option<String>, cx: &mut Context<Self>) {
         let problem = problem.map(SharedString::from);
         if self.projects != projects || self.problem != problem {
             (self.projects, self.problem) = (projects, problem);
+            // Those that are gone or now lead elsewhere
+            let projects = &self.projects;
+            self.trees.retain(|id, (tree, _)| projects.iter().find(|p| p.id == *id).and_then(root).as_ref() == Some(tree.read(cx).root()));
             cx.notify();
         }
+    }
+
+    /// Show or hide the files of a project. Returns None if it has none.
+    pub fn toggle_files(&mut self, id: &str, cx: &mut Context<Self>) -> Option<Entity<FileTree>> {
+        if !self.trees.contains_key(id) {
+            let root = root(self.project(id)?)?;
+            let tree = cx.new(|cx| FileTree::new(root, cx));
+            let events = cx.subscribe(&tree, |_, _, event, cx| {
+                cx.emit(match event {
+                    TreeEvent::Typing => SidebarEvent::Typing,
+                    TreeEvent::Left => SidebarEvent::Left,
+                    TreeEvent::Insert(path) => SidebarEvent::Insert(path.clone()),
+                })
+            });
+            // It may need more or less room
+            let changes = cx.observe(&tree, |_, _, cx| cx.notify());
+            self.trees.insert(id.into(), (tree, [events, changes]));
+        }
+        let tree = self.trees[id].0.clone();
+        tree.update(cx, |tree, cx| tree.show(!tree.is_shown(), cx));
+        cx.notify();
+        Some(tree)
+    }
+
+    fn files(&self, id: &str, cx: &App) -> Option<&Entity<FileTree>> {
+        self.trees.get(id).map(|(tree, _)| tree).filter(|t| t.read(cx).is_shown())
+    }
+
+    pub fn fail(&mut self, problem: String, cx: &mut Context<Self>) {
+        self.problem = Some(problem.into());
+        cx.notify();
+    }
+
+    /// Put the project where this one is, or at the end.
+    fn arrange(&mut self, id: &str, target: Option<&str>, cx: &mut Context<Self>) {
+        // The list may have changed during the drag
+        let position = |id: &str| self.projects.iter().position(|p| p.id == id);
+        let Some(from) = position(id) else { return };
+        let to = match target {
+            Some(target) => position(target),
+            None => Some(self.projects.len() - 1),
+        };
+        let Some(to) = to.filter(|to| *to != from) else { return };
+        let project = self.projects.remove(from);
+        self.projects.insert(to, project);
+        cx.emit(SidebarEvent::Arranged(self.projects.iter().map(|p| p.id.clone()).collect()));
+        cx.notify();
+    }
+
+    /// A list that is too long moves along when a project is held at its edge.
+    fn scroll_along(&mut self, event: &DragMoveEvent<DraggedProject>, cx: &mut Context<Self>) {
+        let (y, edge) = (event.event.position.y, px(24.));
+        let step = match () {
+            _ if y < event.bounds.top() + edge => px(8.),
+            _ if y > event.bounds.bottom() - edge => px(-8.),
+            _ => return,
+        };
+        let mut offset = self.scroll.offset();
+        offset.y = (offset.y + step).clamp(-self.scroll.max_offset().y, px(0.));
+        self.scroll.set_offset(offset);
+        cx.notify();
     }
 
     pub fn projects(&self) -> &[Project] {
@@ -170,7 +283,7 @@ impl Sidebar {
                 .rounded(px(6.))
                 .when(on, |s| s.bg(rgba(theme.accent << 8 | 0x33)))
                 .hover(|s| s.bg(rgb(theme.bar_hover)))
-                .tooltip(move |_, cx| cx.new(|_| Tooltip(hint)).into())
+                .tooltip(move |_, cx| cx.new(|_| Tooltip(hint.into())).into())
                 .child(svg().data(icon).size(px(16.)).text_color(rgb(color)))
         };
         let panes = match (collapsed, can_collapse) {
@@ -186,7 +299,8 @@ impl Sidebar {
             .flex()
             .items_center()
             .gap(px(2.))
-            .child(img(self.logo.clone()).flex_none().size(px(28.)).rounded(px(7.)))
+            // Has room for its shadow on all sides
+            .child(img(self.logo.clone()).flex_none().size(px(36.)).m(px(-4.)))
             .child(
                 div()
                     .flex_1()
@@ -225,9 +339,14 @@ impl Sidebar {
         let gone = self.open.iter().filter(|s| s.project.as_ref().is_some_and(|id| self.project(id).is_none()));
         std::iter::once(Item::General)
             .filter(|_| hangul::contains(GENERAL, &query))
-            .chain(self.projects.iter().filter(|p| hangul::contains(&p.name, &query)).map(Item::Project))
+            .chain(self.projects.iter().filter(|p| !self.is_away(p) && hangul::contains(&p.name, &query)).map(Item::Project))
             .chain(gone.filter(|s| hangul::contains(&s.label, &query)).map(Item::Gone))
             .collect()
+    }
+
+    /// Its folder is gone, maybe with a disk that is not connected.
+    fn is_away(&self, project: &Project) -> bool {
+        !project.can_open() && self.space(Some(&project.id)).is_none()
     }
 
     fn space(&self, id: Option<&String>) -> Option<&OpenSpace> {
@@ -312,6 +431,19 @@ impl Sidebar {
                     }))
                 }))
         });
+        let place = match item {
+            Item::Project(project) => self.projects.iter().position(|p| p.id == project.id),
+            _ => None,
+        };
+        let drag = place.map(|from| {
+            let id = item.id().cloned().unwrap_or_default();
+            (id.clone(), DraggedProject { id, from, label: name.clone().into() })
+        });
+        let files = match item {
+            Item::Project(project) if project.can_open() => Some((project.id.clone(), self.files(&project.id, cx).is_some())),
+            _ => None,
+        };
+        let menu = files.clone();
         let target = item.id().cloned();
         let general = target.is_none();
         div()
@@ -320,9 +452,10 @@ impl Sidebar {
             .group("project")
             .relative()
             .flex_none()
-            .h(px(28.))
-            .px(px(8.))
-            .gap(px(7.))
+            .h(px(29.))
+            .pl(px(3.))
+            .pr(px(8.))
+            .gap(px(5.))
             .flex()
             .items_center()
             .rounded(px(5.))
@@ -335,6 +468,44 @@ impl Sidebar {
                     sidebar.leave(cx);
                     cx.emit(SidebarEvent::Open(target.clone()));
                 }))
+            })
+            .when_some(drag, |s, (id, drag)| {
+                let here = drag.from;
+                s.on_drag(drag, |drag, _, _, cx| cx.new(|_| Ghost(drag.label.clone())))
+                    // A line where it would go
+                    .drag_over::<DraggedProject>(move |s, drag, _, _| {
+                        let s = s.border_0().rounded(px(0.)).border_color(rgb(palette::theme().accent));
+                        match drag.from.cmp(&here) {
+                            std::cmp::Ordering::Less => s.border_b_2(),
+                            std::cmp::Ordering::Equal => s,
+                            std::cmp::Ordering::Greater => s.border_t_2(),
+                        }
+                    })
+                    .on_drop(cx.listener(move |sidebar, drag: &DraggedProject, _, cx| sidebar.arrange(&drag.id, Some(&id), cx)))
+            })
+            .when_some(menu, |s, (id, shown)| {
+                // Of the folder of the project; it belongs to the files
+                s.on_mouse_down(MouseButton::Right, cx.listener(move |sidebar, event: &MouseDownEvent, _, cx| {
+                    let tree = if shown { sidebar.files(&id, cx).cloned() } else { sidebar.toggle_files(&id, cx) };
+                    if let Some(tree) = tree {
+                        tree.update(cx, |tree, cx| tree.open_menu(None, event.position, cx));
+                    }
+                }))
+            })
+            .child({
+                let arrow = div().id(("files", index)).flex_none().w(px(13.)).h_full().flex().items_center().justify_center().text_size(px(9.));
+                match files {
+                    Some((id, shown)) => arrow
+                        .debug_selector(move || format!("files-{index}"))
+                        .opacity(0.7)
+                        .hover(|s| s.opacity(1.).text_color(rgb(theme.bar_strong)))
+                        .child(if shown { "▼" } else { "▶" })
+                        .on_click(cx.listener(move |sidebar, _, _, cx| {
+                            cx.stop_propagation();
+                            sidebar.toggle_files(&id, cx);
+                        })),
+                    None => arrow,
+                }
             })
             .child(match color {
                 Some(color) => div().flex_none().size(px(8.)).rounded_full().bg(rgb(color)),
@@ -362,19 +533,25 @@ impl Render for Sidebar {
         let typing = self.field.focus_handle(cx).is_focused(window);
         let empty = self.field.read(cx).text().is_empty();
         let shown = self.shown(cx);
-        let count = shown.iter().filter(|i| matches!(i, Item::Project(_))).count();
-        let (mut general, mut rows) = (None, Vec::new());
+        let projects = shown.iter().filter(|i| matches!(i, Item::Project(_))).count();
+        let (mut general, mut rows, mut count) = (None, Vec::new(), 0);
         for (position, item) in shown.iter().enumerate() {
-            let row = self.row(rows.len(), item, typing && position == self.selected, cx);
+            let row = self.row(count, item, typing && position == self.selected, cx);
             match item {
                 Item::General => general = Some(row),
-                _ => rows.push(row),
+                _ => {
+                    count += 1;
+                    // A search is for projects
+                    let files = item.id().filter(|_| empty).and_then(|id| self.files(id, cx));
+                    rows.push(row);
+                    rows.extend(files.map(|tree| FileTree::view(tree, cx)));
+                }
             }
         }
         let nothing = general.is_none() && rows.is_empty();
         let message = match &self.problem {
             Some(problem) => Some(problem.clone()),
-            None if self.projects.is_empty() => Some("No projects yet. Add some with +, or drop a folder here.".into()),
+            None if self.projects.iter().all(|p| self.is_away(p)) => Some("No projects yet. Add some with +, or drop a folder here.".into()),
             None if nothing => Some("Nothing found".into()),
             None => None,
         };
@@ -426,7 +603,7 @@ impl Render for Sidebar {
                     .gap(px(6.))
                     .text_size(px(11.))
                     .child("PROJECTS")
-                    .child(div().flex_1().opacity(0.7).child(count.to_string()))
+                    .child(div().flex_1().opacity(0.7).child(projects.to_string()))
                     .child(
                         div()
                             .id("new-project")
@@ -438,7 +615,7 @@ impl Render for Sidebar {
                             .rounded(px(4.))
                             .text_size(px(16.))
                             .hover(|s| s.bg(rgb(theme.bar_hover)))
-                            .tooltip(|_, cx| cx.new(|_| Tooltip("New Project (⌘N)")).into())
+                            .tooltip(|_, cx| cx.new(|_| Tooltip("New Project (⌘N)".into())).into())
                             .child("+")
                             .on_click(cx.listener(|_, _, _, cx| cx.emit(SidebarEvent::NewProject))),
                     ),
@@ -449,13 +626,22 @@ impl Render for Sidebar {
                     .flex_1()
                     .min_h(px(0.))
                     .overflow_y_scroll()
+                    .track_scroll(&self.scroll)
+                    .on_drag_move(cx.listener(|sidebar, event, _, cx| sidebar.scroll_along(event, cx)))
                     .px(px(6.))
-                    .pb(px(6.))
                     .flex()
                     .flex_col()
-                    .gap(px(1.))
                     .children(rows)
-                    .when_some(message, |s, text| s.child(div().p(px(8.)).opacity(0.7).child(text))),
+                    .when_some(message, |s, text| s.child(div().p(px(8.)).opacity(0.7).child(text)))
+                    // Below the last one: to the end
+                    .child(
+                        div()
+                            .debug_selector(|| "list-end".into())
+                            .flex_1()
+                            .min_h(px(12.))
+                            .drag_over::<DraggedProject>(|s, _, _, _| s.border_t_2().border_color(rgb(palette::theme().accent)))
+                            .on_drop(cx.listener(|sidebar, drag: &DraggedProject, _, cx| sidebar.arrange(&drag.id, None, cx))),
+                    ),
             )
     }
 }

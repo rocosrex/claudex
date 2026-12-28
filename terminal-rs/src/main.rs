@@ -47,6 +47,9 @@ struct Args {
     /// Hold Command with the mouse at x,y
     #[cfg(feature = "snapshot")]
     hover: Option<String>,
+    /// Drag from x,y to x,y and hold it there
+    #[cfg(feature = "snapshot")]
+    drag: Option<String>,
 }
 
 fn parse_args() -> anyhow::Result<Args> {
@@ -88,6 +91,8 @@ fn parse_args() -> anyhow::Result<Args> {
             "--click" => args.click.push(value()?),
             #[cfg(feature = "snapshot")]
             "--hover" => args.hover = Some(value()?),
+            #[cfg(feature = "snapshot")]
+            "--drag" => args.drag = Some(value()?),
             other => anyhow::bail!("unknown option {other}\nusage: claudex-terminal [-e COMMAND] [--cwd DIR] [--state FILE] [--settings FILE] [--projects FILE]"),
         }
     }
@@ -149,6 +154,7 @@ fn main() -> anyhow::Result<()> {
             Menu::new("View").items([
                 MenuItem::action("Show or Hide Projects", ToggleSidebar),
                 MenuItem::action("Find Project…", FindProject),
+                MenuItem::action("Show or Hide Files", ToggleFiles),
                 MenuItem::action("Show or Hide Terminals", ToggleTerminals),
                 MenuItem::action("Always on Top", ToggleOnTop),
                 MenuItem::separator(),
@@ -209,7 +215,7 @@ fn main() -> anyhow::Result<()> {
 async fn snapshot(window: WindowHandle<Workspace>, path: PathBuf, args: Args, cx: &mut AsyncApp) -> anyhow::Result<()> {
     use claudex_terminal::terminal::tree::Axis;
     use std::time::Duration;
-    let Args { typed, preedit, delay_ms, extra_tabs, splits, find, close_find, show_settings, click, hover, add, fields, .. } = args;
+    let Args { typed, preedit, delay_ms, extra_tabs, splits, find, close_find, show_settings, click, hover, drag, add, fields, .. } = args;
     let executor = cx.background_executor().clone();
     let wait = |ms| executor.timer(Duration::from_millis(ms));
     wait(300).await;
@@ -242,8 +248,11 @@ async fn snapshot(window: WindowHandle<Workspace>, path: PathBuf, args: Args, cx
             wait(1500).await;
         }
     }
-    for (x, y) in click.iter().filter_map(|c| c.split_once(',')) {
-        let (position, modifiers, button) = (point(px(x.parse()?), px(y.parse()?)), Modifiers::default(), MouseButton::Left);
+    for click in &click {
+        // "right" in front of it for the other button
+        let (button, at) = click.strip_prefix("right").map_or((MouseButton::Left, click.as_str()), |at| (MouseButton::Right, at));
+        let (x, y) = at.split_once(',').ok_or_else(|| anyhow::anyhow!("--click needs x,y"))?;
+        let (position, modifiers) = (point(px(x.parse()?), px(y.parse()?)), Modifiers::default());
         window.update(cx, |_, window, cx| {
             window.dispatch_event(PlatformInput::MouseMove(MouseMoveEvent { position, modifiers, pressed_button: None }), cx);
             window.dispatch_event(PlatformInput::MouseDown(MouseDownEvent { position, modifiers, button, click_count: 1, first_mouse: false }), cx);
@@ -259,7 +268,9 @@ async fn snapshot(window: WindowHandle<Workspace>, path: PathBuf, args: Args, cx
         // The keys must live as long as the app
         for keys in text.leak().split(' ') {
             let keystroke = Keystroke::parse(keys)?;
-            window.update(cx, |_, window, cx| window.dispatch_keystroke(keystroke, cx))?;
+            // Not through the workspace: a key may draw the window at once, and
+            // the workspace cannot be drawn while it is being updated
+            AnyWindowHandle::from(window).update(cx, |_, window, cx| window.dispatch_keystroke(keystroke, cx))?;
             wait(30).await;
         }
         wait(delay_ms.max(300)).await;
@@ -267,6 +278,19 @@ async fn snapshot(window: WindowHandle<Workspace>, path: PathBuf, args: Args, cx
     if show_settings {
         window.update(cx, |w, window, cx| w.toggle_settings(window, cx))?;
         wait(2000).await;
+    }
+    if let Some(drag) = drag {
+        let at: Vec<f32> = drag.split(',').map(str::parse).collect::<Result<_, _>>()?;
+        let [x, y, to_x, to_y] = at[..] else { anyhow::bail!("--drag needs x,y,x,y") };
+        let (start, modifiers, button) = (point(px(x), px(y)), Modifiers::default(), MouseButton::Left);
+        window.update(cx, |_, window, cx| {
+            window.dispatch_event(PlatformInput::MouseMove(MouseMoveEvent { position: start, modifiers, pressed_button: None }), cx);
+            window.dispatch_event(PlatformInput::MouseDown(MouseDownEvent { position: start, modifiers, button, click_count: 1, first_mouse: false }), cx);
+        })?;
+        for position in [start + point(px(0.), px(8.)), point(px(to_x), px(to_y))] {
+            window.update(cx, |_, window, cx| window.dispatch_event(PlatformInput::MouseMove(MouseMoveEvent { position, modifiers, pressed_button: Some(button) }), cx))?;
+            wait(200).await;
+        }
     }
     if let Some((x, y)) = hover.as_deref().and_then(|h| h.split_once(',')) {
         let position = point(px(x.parse()?), px(y.parse()?));

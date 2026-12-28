@@ -1,5 +1,6 @@
 //! The terminal view: drawing, keyboard, macOS input method and mouse.
 
+use crate::files::{self, DraggedPath};
 use crate::terminal::frame::Frame;
 use crate::field::{Field, FieldEvent};
 use crate::terminal::links::{self, Link};
@@ -296,7 +297,8 @@ impl TerminalView {
                 });
                 self.session.write(reply.into_bytes());
             }
-            Event::Exit => cx.emit(TerminalEvent::Exited),
+            // Not if the window is about to close, see `Workspace::close`
+            Event::Exit if !self.session.is_hung_up() => cx.emit(TerminalEvent::Exited),
             _ => {}
         }
     }
@@ -342,6 +344,13 @@ impl TerminalView {
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
             self.type_bytes(keys::paste(&text, self.mode()), cx);
         }
+    }
+
+    /// As if pasted, each as one word.
+    pub fn insert_paths(&mut self, paths: &[impl AsRef<str>], cx: &mut Context<Self>) {
+        self.commit_preedit(cx);
+        let text: String = paths.iter().map(|path| files::as_word(path.as_ref()) + " ").collect();
+        self.type_bytes(keys::paste(&text, self.mode()), cx);
     }
 
     fn select_all(&mut self, _: &SelectAll, _: &mut Window, cx: &mut Context<Self>) {
@@ -1136,6 +1145,15 @@ impl Render for TerminalView {
             .on_mouse_up(MouseButton::Middle, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_scroll(cx.listener(Self::on_scroll))
+            .on_drop(cx.listener(|view, path: &DraggedPath, window, cx| {
+                view.insert_paths(&[&path.0], cx);
+                view.focus.focus(window, cx);
+            }))
+            .on_drop(cx.listener(|view, paths: &ExternalPaths, window, cx| {
+                let paths: Vec<_> = paths.paths().iter().map(|p| p.to_string_lossy()).collect();
+                view.insert_paths(&paths, cx);
+                view.focus.focus(window, cx);
+            }))
             .child(
                 canvas(
                     move |bounds, window, cx| {

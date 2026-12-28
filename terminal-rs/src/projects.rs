@@ -7,6 +7,7 @@ use crate::hangul;
 use crate::ssh::Remote;
 use anyhow::Context as _;
 use rusqlite::{Connection, OpenFlags};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -79,8 +80,9 @@ impl Projects {
         Some(Self { own: own.join("projects.db"), ..Self::new(support.join("claudex/claudex.db"), own.join("claudex.db")) })
     }
 
-    /// Those added here first, as they are the newest. Also says what went
-    /// wrong, as one half may be there without the other.
+    /// In the order they were put in. Others come first, those added here
+    /// before the rest, as they are the newest. Also says what went wrong, as
+    /// one half may be there without the other.
     pub fn load(&mut self) -> (Vec<Project>, Option<String>) {
         let mut projects = Vec::new();
         let mut problem = None;
@@ -90,7 +92,35 @@ impl Projects {
                 Err(error) => problem = Some(format!("{error:#}")),
             }
         }
+        match self.positions() {
+            Ok(positions) => projects.sort_by_key(|p| positions.get(&p.id).copied()),
+            Err(error) => problem = Some(format!("could not read the order of the projects: {error:#}")),
+        }
         (projects, problem)
+    }
+
+    fn positions(&self) -> anyhow::Result<HashMap<String, i64>> {
+        if !self.own.exists() {
+            return Ok(HashMap::new());
+        }
+        let own = open(&self.own)?;
+        if !own.table_exists(None, "positions")? {
+            return Ok(HashMap::new()); // made before there was an order
+        }
+        let mut query = own.prepare("SELECT id, position FROM positions")?;
+        let rows = query.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Keep the projects in this order, also those of the other app: its own
+    /// order is not changed.
+    pub fn arrange(&self, ids: &[String]) -> anyhow::Result<()> {
+        let mut own = self.write()?;
+        let transaction = own.transaction()?;
+        for (position, id) in ids.iter().enumerate() {
+            transaction.execute("INSERT OR REPLACE INTO positions (id, position) VALUES (?1, ?2)", rusqlite::params![id, position as i64])?;
+        }
+        Ok(transaction.commit()?)
     }
 
     fn load_own(&self) -> anyhow::Result<Vec<Project>> {
@@ -109,6 +139,7 @@ impl Projects {
         std::fs::set_permissions(&self.own, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
         own.busy_timeout(Duration::from_millis(500))?;
         own.execute_batch(SCHEMA)?;
+        own.execute_batch("CREATE TABLE IF NOT EXISTS positions (id TEXT PRIMARY KEY, position INTEGER NOT NULL)")?;
         Ok(own)
     }
 
@@ -387,6 +418,37 @@ mod tests {
         projects.update(&new[0]).unwrap();
         let mut alone = Projects { own: projects.own.clone(), ..Projects::new(directory.join("none.db"), directory.join("none-copy.db")) };
         assert_eq!((alone.load().0.len(), alone.load().1), (1, None));
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn the_order_is_kept() {
+        let directory = std::env::temp_dir().join(format!("claudex-projects-order-{}", std::process::id()));
+        let db = claudex(&directory);
+        for (order, id) in ["a", "b", "c"].into_iter().enumerate() {
+            insert(&db, id, id, "/tmp", "active", order as i32, "");
+        }
+        let mut projects = Projects::new(directory.join("claudex.db"), directory.join("copy.db"));
+        let before = std::fs::read(directory.join("claudex.db-wal")).unwrap();
+        let names = |projects: &mut Projects| {
+            let (list, problem) = projects.load();
+            assert_eq!(problem, None);
+            list.into_iter().map(|p| p.name).collect::<String>()
+        };
+        projects.arrange(&["c".into(), "a".into(), "b".into()]).unwrap();
+        assert_eq!(names(&mut projects), "cab");
+        assert_eq!(std::fs::read(directory.join("claudex.db-wal")).unwrap(), before);
+        // New ones are first, wherever they come from
+        let new = |name: &str| Project { id: String::new(), name: name.into(), icon: String::new(), color: 0, status: "active".into(), place: Place::Folder("/tmp".into()), own: true };
+        let mut own = [new("x")];
+        projects.add(&mut own).unwrap();
+        insert(&db, "d", "d", "/tmp", "active", 9, "");
+        assert_eq!(names(&mut projects), "xdcab");
+        projects.arrange(&["b".into(), own[0].id.clone(), "a".into(), "d".into(), "c".into()]).unwrap();
+        assert_eq!(names(&mut projects), "bxadc");
+        // A database from before there was an order
+        Connection::open(&projects.own).unwrap().execute_batch("DROP TABLE positions").unwrap();
+        assert_eq!(names(&mut projects), "xabcd");
         std::fs::remove_dir_all(directory).unwrap();
     }
 
