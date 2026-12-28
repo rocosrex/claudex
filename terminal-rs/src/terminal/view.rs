@@ -1,14 +1,16 @@
 //! The terminal view: drawing, keyboard, macOS input method and mouse.
 
-use crate::frame::Frame;
+use crate::files::{self, DraggedPath};
+use crate::terminal::frame::Frame;
 use crate::field::{Field, FieldEvent};
-use crate::links::{self, Link};
-use crate::search::{self, Match};
+use crate::terminal::links::{self, Link};
+use crate::terminal::search::{self, Match};
 use crate::settings::{self, FONT_SIZES, HISTORY, Settings};
-use crate::transcript::{self, State as Transcript};
-use crate::session::{GridSize, Session};
+use crate::terminal::transcript::{self, State as Transcript};
+use crate::terminal::session::{GridSize, Session};
 use crate::palette::hsla as color;
-use crate::{hangul, keys, mouse, palette};
+use crate::terminal::{keys, mouse};
+use crate::{hangul, palette};
 use alacritty_terminal::event::{Event, WindowSize};
 use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Column, Point as GridPoint, Side};
@@ -295,7 +297,8 @@ impl TerminalView {
                 });
                 self.session.write(reply.into_bytes());
             }
-            Event::Exit => cx.emit(TerminalEvent::Exited),
+            // Not if the window is about to close, see `Workspace::close`
+            Event::Exit if !self.session.is_hung_up() => cx.emit(TerminalEvent::Exited),
             _ => {}
         }
     }
@@ -343,6 +346,13 @@ impl TerminalView {
         }
     }
 
+    /// As if pasted, each as one word.
+    pub fn insert_paths(&mut self, paths: &[impl AsRef<str>], cx: &mut Context<Self>) {
+        self.commit_preedit(cx);
+        let text: String = paths.iter().map(|path| files::as_word(path.as_ref()) + " ").collect();
+        self.type_bytes(keys::paste(&text, self.mode()), cx);
+    }
+
     fn select_all(&mut self, _: &SelectAll, _: &mut Window, cx: &mut Context<Self>) {
         {
             let mut term = self.session.term.lock();
@@ -386,7 +396,7 @@ impl TerminalView {
             let field = self.last_query.take().unwrap_or_else(|| cx.new(Field::new));
             let events = cx.subscribe_in(&field, window, |view, _, event, window, cx| match event {
                 FieldEvent::Changed => view.search_changed(cx),
-                FieldEvent::Older => view.step(true, cx),
+                FieldEvent::Entered | FieldEvent::Older => view.step(true, cx),
                 FieldEvent::Newer => view.step(false, cx),
                 FieldEvent::Closed => view.close_search(window, cx),
             });
@@ -1135,6 +1145,15 @@ impl Render for TerminalView {
             .on_mouse_up(MouseButton::Middle, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_scroll(cx.listener(Self::on_scroll))
+            .on_drop(cx.listener(|view, path: &DraggedPath, window, cx| {
+                view.insert_paths(&[&path.0], cx);
+                view.focus.focus(window, cx);
+            }))
+            .on_drop(cx.listener(|view, paths: &ExternalPaths, window, cx| {
+                let paths: Vec<_> = paths.paths().iter().map(|p| p.to_string_lossy()).collect();
+                view.insert_paths(&paths, cx);
+                view.focus.focus(window, cx);
+            }))
             .child(
                 canvas(
                     move |bounds, window, cx| {

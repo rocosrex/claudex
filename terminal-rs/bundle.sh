@@ -10,7 +10,7 @@ APP="target/bundle/Claudex Terminal.app"
 rm -rf target/bundle
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp target/release/claudex-terminal "$APP/Contents/MacOS/"
-cp ../assets/icon.icns "$APP/Contents/Resources/"
+cp assets/icon.icns "$APP/Contents/Resources/"
 cat > "$APP/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

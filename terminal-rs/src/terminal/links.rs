@@ -1,8 +1,8 @@
 //! Links under the mouse: those a program declares (OSC 8), and addresses
 //! that just appear in the text.
 
-use crate::search::{LogicalLine, Match, logical_line, logical_start};
-use crate::transcript::TAG;
+use crate::terminal::search::{LogicalLine, Match, logical_line, logical_start};
+use crate::terminal::transcript::TAG;
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::index::{Direction, Point};
 use alacritty_terminal::term::Term;
@@ -134,7 +134,7 @@ fn starts_with_particle(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session::{GridSize, Session};
+    use crate::terminal::session::{GridSize, Session};
     use alacritty_terminal::index::{Column, Line};
 
     fn urls(text: &str) -> Vec<&str> {

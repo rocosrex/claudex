@@ -1,7 +1,7 @@
 //! What is restored when the app opens again: the window, its tabs and panes,
 //! and their folders. Programs are not restarted.
 
-use crate::tree::Tree;
+use crate::terminal::tree::Tree;
 use gpui::{App, Bounds, Pixels, Window, WindowBounds, WindowOptions, point, px, size};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -13,8 +13,29 @@ const TITLE_BAR: Pixels = px(32.);
 pub struct State {
     #[serde(default)]
     pub window: Option<SavedWindow>,
+    /// The tab in front, of all projects
     pub active: usize,
+    /// Those of a project are next to each other. None if all were on other
+    /// computers, as those are not connected to again
     pub tabs: Vec<SavedTab>,
+    #[serde(default = "shown")]
+    pub sidebar: bool,
+    #[serde(default = "sidebar_width")]
+    pub sidebar_width: f32,
+    /// Only the sidebar is shown
+    #[serde(default)]
+    pub collapsed: bool,
+    /// Above the windows of other apps
+    #[serde(default)]
+    pub on_top: bool,
+}
+
+pub fn sidebar_width() -> f32 {
+    220.
+}
+
+fn shown() -> bool {
+    true
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -23,6 +44,12 @@ pub struct SavedTab {
     pub tree: Tree<usize>,
     pub panes: Vec<SavedPane>,
     pub focused: usize,
+    /// Id of the project it was opened for
+    #[serde(default)]
+    pub project: Option<String>,
+    /// The one to show among those of its project
+    #[serde(default)]
+    pub front: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -64,6 +91,12 @@ impl SavedWindow {
             mode,
             bounds: [b.origin.x, b.origin.y, b.size.width, height].map(Pixels::as_f32),
         }
+    }
+
+    /// As if the window were this wide.
+    pub fn with_width(mut self, width: Pixels) -> Self {
+        self.bounds[2] = width.as_f32();
+        self
     }
 
     /// Same place if the display is still there, else centered.
@@ -119,7 +152,7 @@ impl State {
         let dropped = state.tabs.iter().take(state.active).filter(|tab| !tab.is_valid()).count();
         state.tabs.retain(SavedTab::is_valid);
         state.active = (state.active - dropped).min(state.tabs.len().saturating_sub(1));
-        (!state.tabs.is_empty()).then_some(state)
+        Some(state)
     }
 
     pub fn save(&self, path: &Path) -> anyhow::Result<()> {
@@ -147,7 +180,7 @@ impl SavedPane {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tree::Axis;
+    use crate::terminal::tree::Axis;
 
     fn file(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("claudex-state-{}", std::process::id()));
@@ -159,14 +192,14 @@ mod tests {
         let pane = SavedPane { directory: Some(directory.into()), font_size: 13. };
         let mut tree = Tree::Leaf(0);
         tree.split(0, Axis::Vertical, 1);
-        SavedTab { tree, panes: vec![pane.clone(), pane], focused: 1 }
+        SavedTab { tree, panes: vec![pane.clone(), pane], focused: 1, project: Some("a".into()), front: true }
     }
 
     #[test]
     fn survives_a_round_trip() {
         let path = file("round-trip/state.json");
         let window = SavedWindow { display: None, mode: Mode::Windowed, bounds: [1., 2., 860., 560.] };
-        let state = State { window: Some(window), active: 1, tabs: vec![tab("/tmp"), tab("/Users/한글 폴더")] };
+        let state = State { window: Some(window), active: 1, tabs: vec![tab("/tmp"), tab("/Users/한글 폴더")], sidebar: false, sidebar_width: 300., collapsed: true, on_top: true };
         state.save(&path).unwrap();
         assert_eq!(State::load(&path), Some(state));
     }
@@ -180,9 +213,9 @@ mod tests {
         // Only the tab that makes no sense is dropped
         let mut bad = tab("/tmp");
         bad.panes.pop();
-        let state = State { window: None, active: 1, tabs: vec![bad, tab("/")] };
+        let state = State { window: None, active: 1, tabs: vec![bad, tab("/")], sidebar: true, sidebar_width: 220., collapsed: false, on_top: false };
         state.save(&path).unwrap();
-        assert_eq!(State::load(&path), Some(State { window: None, active: 0, tabs: vec![tab("/")] }));
+        assert_eq!(State::load(&path), Some(State { window: None, active: 0, tabs: vec![tab("/")], sidebar: true, sidebar_width: 220., collapsed: false, on_top: false }));
     }
 
     #[test]

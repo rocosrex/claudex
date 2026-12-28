@@ -40,6 +40,30 @@ pub fn columns(text: &str) -> usize {
     cells(text).iter().map(|(_, w)| w).sum()
 }
 
+/// Lower case, with Hangul taken apart into the letters as typed, so that text
+/// still being composed is a part of the finished text: "한ㄱ" of "한글".
+pub fn letters(text: &str) -> String {
+    const FIRST: &str = "ㄱㄲㄴㄷㄸㄹㅁㅂㅃㅅㅆㅇㅈㅉㅊㅋㅌㅍㅎ";
+    const LAST: [&str; 27] = [
+        "ㄱ", "ㄲ", "ㄱㅅ", "ㄴ", "ㄴㅈ", "ㄴㅎ", "ㄷ", "ㄹ", "ㄹㄱ", "ㄹㅁ", "ㄹㅂ", "ㄹㅅ", "ㄹㅌ", "ㄹㅍ", "ㄹㅎ", //
+        "ㅁ", "ㅂ", "ㅂㅅ", "ㅅ", "ㅆ", "ㅇ", "ㅈ", "ㅊ", "ㅋ", "ㅌ", "ㅍ", "ㅎ",
+    ];
+    // These vowels are typed as two, the first of which is shown meanwhile
+    const VOWELS: [&str; 21] = [
+        "ㅏ", "ㅐ", "ㅑ", "ㅒ", "ㅓ", "ㅔ", "ㅕ", "ㅖ", "ㅗ", "ㅗㅏ", "ㅗㅐ", "ㅗㅣ", "ㅛ", "ㅜ", "ㅜㅓ", "ㅜㅔ", "ㅜㅣ", "ㅠ", "ㅡ", "ㅡㅣ", "ㅣ",
+    ];
+    let mut out = String::new();
+    for c in text.to_lowercase().nfd() {
+        match c {
+            '\u{1100}'..='\u{1112}' => out.extend(FIRST.chars().nth(c as usize - 0x1100)),
+            '\u{1161}'..='\u{1175}' => out.push_str(VOWELS[c as usize - 0x1161]),
+            '\u{11a8}'..='\u{11c2}' => out.push_str(LAST[c as usize - 0x11a8]),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 /// The QWERTY key under a Hangul letter on the standard 2-set layout, so that
 /// Ctrl+C still works when it arrives as Ctrl+ㅊ.
 pub fn qwerty_key(jamo: char) -> Option<char> {
@@ -57,6 +81,11 @@ pub fn qwerty_key(jamo: char) -> Option<char> {
     };
     let index = HANGUL.chars().position(|c| c == base)?;
     QWERTY.chars().nth(index)
+}
+
+/// Also finds "한글" while it is still "한ㄱ".
+pub fn contains(text: &str, typed: &str) -> bool {
+    letters(text).contains(&letters(typed.trim()))
 }
 
 #[cfg(test)]

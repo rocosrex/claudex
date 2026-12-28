@@ -160,7 +160,7 @@ impl Frame {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session::{GridSize, Session};
+    use crate::terminal::session::{GridSize, Session};
     use unicode_normalization::UnicodeNormalization;
 
     fn frame(cols: usize, bytes: &str) -> Frame {

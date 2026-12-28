@@ -99,7 +99,7 @@ pub fn find<T>(term: &Term<T>, query: &str, first: Line, last: Line) -> Vec<Matc
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session::{GridSize, Session};
+    use crate::terminal::session::{GridSize, Session};
     use unicode_normalization::UnicodeNormalization;
 
     /// Matches as (line, first column, last line, last column).
