@@ -1,9 +1,11 @@
 //! The settings, shown over the terminals so that changes can be judged at once.
 
 use crate::palette::{self, THEMES};
+use crate::claude_hooks;
 use crate::settings::{FONT_SIZES, HISTORY, Settings, font_uses};
 use gpui::prelude::FluentBuilder;
 use gpui::*;
+use std::path::PathBuf;
 
 pub struct Closed;
 
@@ -12,6 +14,10 @@ pub struct SettingsPanel {
     latin: Vec<SharedString>,
     hangul: Vec<SharedString>,
     scroll: [ScrollHandle; 2],
+    /// The settings of Claude Code
+    claude: PathBuf,
+    /// Whether it sends notifications, or what went wrong
+    notifies: Result<bool, String>,
 }
 
 impl EventEmitter<Closed> for SettingsPanel {}
@@ -56,7 +62,25 @@ impl SettingsPanel {
             anyhow::Ok(())
         })
         .detach_and_log_err(cx);
-        Self { focus: cx.focus_handle(), latin: Vec::new(), hangul: Vec::new(), scroll: Default::default() }
+        Self { focus: cx.focus_handle(), latin: Vec::new(), hangul: Vec::new(), scroll: Default::default(), claude: PathBuf::new(), notifies: Ok(false) }.with_claude(claude_hooks::default_path())
+    }
+
+    fn with_claude(mut self, path: PathBuf) -> Self {
+        self.notifies = claude_hooks::is_on(&path).map_err(|error| format!("{error:#}"));
+        self.claude = path;
+        self
+    }
+
+    #[cfg(test)]
+    pub fn set_claude(&mut self, path: PathBuf) {
+        self.notifies = Ok(claude_hooks::is_on(&path).unwrap());
+        self.claude = path;
+    }
+
+    fn set_notifies(&mut self, on: bool, cx: &mut Context<Self>) {
+        let result = claude_hooks::set(&self.claude, on).and_then(|()| claude_hooks::is_on(&self.claude));
+        self.notifies = result.map_err(|error| format!("{error:#}"));
+        cx.notify();
     }
 
     fn button(id: impl Into<ElementId>, selected: bool) -> Stateful<Div> {
@@ -186,6 +210,17 @@ impl Render for SettingsPanel {
                     .child(Self::fonts("hangul", "Hangul font", "한글 가나다", &self.hangul, &settings.hangul_font, &self.scroll[1], |s, name| s.hangul_font = name)),
             )
             .child(Self::row("History").children(history).child(div().text_size(px(11.)).child("More uses more memory.")))
+            .child(
+                Self::row("Claude")
+                    .children([("Notify", true), ("Off", false)].map(|(text, on)| {
+                        let id = if on { "notify-on" } else { "notify-off" };
+                        Self::button(id, self.notifies == Ok(on)).flex_none().debug_selector(|| id.into()).child(text).on_click(cx.listener(move |panel, _, _, cx| panel.set_notifies(on, cx)))
+                    }))
+                    .child(div().flex_1().min_w(px(0.)).text_size(px(11.)).child(match &self.notifies {
+                        Err(error) => error.clone(),
+                        Ok(_) => "Tells you when Claude is done or has a question. Adds hooks to the settings of Claude Code, which do nothing in other terminals.".into(),
+                    })),
+            )
             .child(
                 div().flex().child(
                     Self::button("defaults", false)

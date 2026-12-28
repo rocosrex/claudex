@@ -249,6 +249,32 @@ impl Tabs {
         self.tabs.iter().any(|t| t.bell)
     }
 
+    pub fn has(&self, terminal: EntityId) -> bool {
+        self.tab_of(terminal).is_some()
+    }
+
+    /// Whether this terminal is on the screen.
+    pub fn shows(&self, terminal: EntityId) -> bool {
+        self.front && self.tab_of(terminal) == Some(self.active)
+    }
+
+    /// Something there wants attention, or no longer. Not for what is on the
+    /// screen.
+    pub fn mark(&mut self, terminal: EntityId, on: bool, cx: &mut Context<Self>) {
+        if let Some(index) = self.tab_of(terminal) {
+            self.tabs[index].bell = on && !self.shows(terminal);
+            cx.notify();
+        }
+    }
+
+    /// Bring this terminal to the front, with the keyboard.
+    pub fn reveal(&mut self, terminal: EntityId, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(index) = self.tab_of(terminal) {
+            self.select(index, window, cx);
+            self.focus_pane(terminal, window, cx);
+        }
+    }
+
     /// Programs that would be stopped.
     pub fn running(&self, cx: &App) -> Vec<String> {
         self.tabs.iter().flat_map(|t| t.running(cx)).collect()

@@ -84,6 +84,34 @@ logged in in a terminal.
 Drag projects to put them in another order. It is kept in `projects.db`, so the
 order in the Claudex app stays as it is. New projects appear at the top.
 
+## Top row
+
+There is no title bar. The buttons of the window are in the sidebar, or above
+the terminal while the sidebar is hidden. The row above the terminals shows the
+project, the folder of its terminal and what runs there. Drag either to move the
+window, or double-click it to zoom (`mac.rs`).
+
+## Notifications
+
+"Notify" in the settings (⌘,) adds hooks to `~/.claude/settings.json`
+(`claude_hooks.rs`), and "Off" removes them; the rest of the file stays, with a
+copy in `settings.json.claudex-backup`. From then on Claude Code tells the app
+when it is done or waits for an answer (`notices.rs`):
+
+- A card at the top right, for up to four terminals. A click leads to the
+  terminal. "Done" goes after eight seconds, a question stays until it is seen.
+- 💬 or ❓ at the name of the project, which blinks: three times when Claude is
+  done, and all the time while it waits.
+- The number of these terminals on the icon in the Dock.
+
+There is none for the terminal on the screen while the window is in front. It
+ends when that terminal is looked at, or Claude goes on.
+
+The hooks do nothing in other terminals: they need `CLAUDEX_TERMINAL`, the path
+of a socket, which only terminals of this app have. An app started from one of
+them inherits it, but not the terminal itself, which is how the app tells them
+apart. `claude -p` and Claude on other computers send nothing.
+
 ## Tabs and panes
 
 | Keys | Action |
